@@ -1,0 +1,2 @@
+# Project Context
+StudyPilot is a code-based WhatsApp AI Student Productivity Agent for an academic software development and management assignment. Phase 1 establishes a local Python backend. Planned integrations include FastAPI, Gemini, LangGraph, MongoDB, WhatsApp Cloud API, Trello, and persistent scheduling. WhatsApp platform eligibility and messaging template restrictions require deployment review; no approval is assumed.
