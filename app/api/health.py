@@ -1,7 +1,10 @@
 """Health check API route."""
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
+from pymongo.errors import PyMongoError
+
+from app.database.connection import get_database
 
 router = APIRouter(tags=["health"])
 
@@ -12,13 +15,10 @@ def health_check() -> dict[str, str]:
 
 
 @router.get("/health/db")
-async def database_health(request: Request) -> JSONResponse:
+async def database_health(database=Depends(get_database)) -> JSONResponse:
     """Report database readiness, without affecting basic app liveness."""
-    database = getattr(request.app.state, "database", None)
-    if database is None:
-        return JSONResponse(status_code=503, content={"status": "unavailable"})
     try:
         await database.command("ping")
-    except Exception:
+    except PyMongoError:
         return JSONResponse(status_code=503, content={"status": "unavailable"})
     return JSONResponse(status_code=200, content={"status": "ready"})

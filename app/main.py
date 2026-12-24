@@ -1,9 +1,9 @@
 """FastAPI application entry point."""
 
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI
 
 from app.api.health import router as health_router
+from app.api.students import router as students_router
 from app.config import settings
 from app.database.connection import lifespan
 
@@ -21,3 +21,4 @@ def read_root() -> dict[str, str]:
 
 
 app.include_router(health_router)
+app.include_router(students_router)

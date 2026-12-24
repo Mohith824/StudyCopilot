@@ -2,12 +2,25 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import FastAPI
+from fastapi import HTTPException, Request, status
 from pymongo import AsyncMongoClient
 from pymongo.errors import PyMongoError
 
 from app.config import settings
+
+
+def get_database(request: Request) -> Any:
+    """Return the active database for routes, or a clear 503 if unavailable."""
+    database = getattr(request.app.state, "database", None)
+    if database is None or not getattr(request.app.state, "database_available", False):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database is unavailable",
+        )
+    return database
 
 
 @asynccontextmanager
@@ -16,17 +29,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.mongo_client = None
     app.state.database = None
     if settings.mongodb_uri:
-        client = AsyncMongoClient(
-            settings.mongodb_uri,
-            serverSelectionTimeoutMS=3000,
-            connectTimeoutMS=3000,
-        )
-        app.state.mongo_client = client
-        app.state.database = client[settings.mongodb_db_name]
+        client = None
         try:
+            client = AsyncMongoClient(
+                settings.mongodb_uri,
+                serverSelectionTimeoutMS=3000,
+                connectTimeoutMS=3000,
+            )
+            app.state.mongo_client = client
+            app.state.database = client[settings.mongodb_db_name]
             await client.admin.command("ping")
+            await app.state.database["students"].create_index("phone_number", unique=True)
             app.state.database_available = True
-        except PyMongoError:
+        except (PyMongoError, OSError, ValueError):
             app.state.database_available = False
     else:
         app.state.database_available = False
