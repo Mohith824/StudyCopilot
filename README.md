@@ -13,7 +13,7 @@ Study planning, task management, reminders, and conversational assistance.
 FastAPI, Gemini, LangGraph, MongoDB, WhatsApp Cloud API, Trello, and a persistent scheduling mechanism.
 
 ## Current development status
-Phase 1: minimal FastAPI backend with root and health endpoints, environment settings, and automated tests.
+Phase 2: optional asynchronous MongoDB connection and local student profile CRUD API. Student endpoints are for local development and must not be publicly exposed before authentication and authorization are implemented.
 
 StudyPilot is an academic project exploring how an AI assistant can help students organize their productivity. WhatsApp platform eligibility and message template restrictions are deployment considerations; approval must not be assumed.
 
@@ -47,3 +47,28 @@ Run the automated tests from the project directory:
 ```powershell
 python -m pytest
 ```
+
+## MongoDB configuration
+
+The application uses PyMongo's asynchronous `AsyncMongoClient`. Copy `.env.example` to `.env` and set `MONGODB_URI` to your Atlas connection string and `MONGODB_DB_NAME` to a database name. Keep `.env` private; it is ignored by Git. Startup creates one pooled client, performs a ping and creates the unique student phone index. Shutdown closes the client. Without a configured or reachable database, `/` and `/health` remain usable while database-dependent routes return HTTP 503.
+
+## Student profile data
+
+Each `students` document contains `name`, unique normalized `phone_number`, `department`, `semester` (supported range 1–12), `subjects`, IANA `timezone`, `preferences` (`study_start`, `study_end`, `language`), and UTC-aware `created_at` and `updated_at`. MongoDB stores an ObjectId in `_id`; API responses expose it as the string `id`. Phone numbers are not authentication identities.
+
+## Student API
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| POST | `/api/students` | Create a profile (201) |
+| GET | `/api/students/{student_id}` | Retrieve one profile (200) |
+| PATCH | `/api/students/{student_id}` | Partially update a profile (200) |
+| DELETE | `/api/students/{student_id}` | Delete a profile (204) |
+
+Malformed IDs return 400, missing profiles 404, duplicate phone numbers 409, invalid input 422, and unavailable database operations 503. There is no public phone lookup or list endpoint. These endpoints have no authentication or authorization and must remain local until access controls are added.
+
+## Testing MongoDB behavior
+
+The default `python -m pytest` suite uses isolated in-memory test doubles and does not require Atlas credentials or modify database data. Live persistence verification requires a configured `.env`; use only synthetic records in a dedicated test database. No live MongoDB integration test is enabled by default.
+
+The connection pool belongs to the application lifespan: startup creates the client, checks readiness, and ensures the unique phone index; shutdown closes the client. `/health` checks whether the application process is responding. `/health/db` checks whether the configured database can respond to a ping.
