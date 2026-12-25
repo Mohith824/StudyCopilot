@@ -35,6 +35,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 settings.mongodb_uri,
                 serverSelectionTimeoutMS=3000,
                 connectTimeoutMS=3000,
+                tz_aware=True,
             )
             app.state.mongo_client = client
             app.state.database = client[settings.mongodb_db_name]
