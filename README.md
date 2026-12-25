@@ -13,7 +13,7 @@ Study planning, task management, reminders, and conversational assistance.
 FastAPI, Gemini, LangGraph, MongoDB, WhatsApp Cloud API, Trello, and a persistent scheduling mechanism.
 
 ## Current development status
-Phase 2: optional asynchronous MongoDB connection and local student profile CRUD API. Student endpoints are for local development and must not be publicly exposed before authentication and authorization are implemented.
+Phase 3B.1: optional asynchronous MongoDB connection, local student profile CRUD API, and an isolated WhatsApp webhook application. Student endpoints are for local development and must not be publicly exposed before authentication and authorization are implemented.
 
 StudyPilot is an academic project exploring how an AI assistant can help students organize their productivity. WhatsApp platform eligibility and message template restrictions are deployment considerations; approval must not be assumed.
 
@@ -40,6 +40,14 @@ Start the development server:
 python -m uvicorn app.main:app --reload
 ```
 
+The main backend runs on port 8000 and includes the root, health, student, and WhatsApp webhook routes. To run only the webhook application on port 8001, use a second terminal:
+
+```powershell
+python -m uvicorn app.webhook_main:app --reload --port 8001
+```
+
+The webhook-only application exposes only `GET` and `POST /api/webhooks/whatsapp`, disables Swagger, ReDoc, and OpenAPI, and does not initialize MongoDB. Its local webhook URL is `http://127.0.0.1:8001/api/webhooks/whatsapp`. The main app's database lifecycle remains in place on port 8000.
+
 The root endpoint is `http://127.0.0.1:8000/`, the health endpoint is `http://127.0.0.1:8000/health`, and interactive Swagger documentation is at `http://127.0.0.1:8000/docs` (OpenAPI JSON: `/openapi.json`). Stop the server with `Ctrl+C`.
 
 Run the automated tests from the project directory:
@@ -65,7 +73,43 @@ WhatsApp settings are optional; the backend continues to run without them. Copy 
 | `WHATSAPP_APP_SECRET` | Meta app secret intended for future webhook signature validation. Stored as a secret value and masked in its representation. |
 | `WHATSAPP_API_VERSION` | Graph API version segment used by future requests, such as the version selected for your Meta app. |
 
-Set all six values for `settings.whatsapp_configuration_ready()` to return `True`. This reports only that the settings are present; it does not contact Meta or verify that credentials, IDs, permissions, or the live connection work. Access token, verification token, and app secret values use Pydantic `SecretStr` and are not exposed through API routes or logged by this configuration helper. Keep `.env` private and use `.env.example` only as a placeholder template. No WhatsApp webhook or messaging endpoints are implemented in this phase.
+Set all six values for `settings.whatsapp_configuration_ready()` to return `True`. This reports only that the settings are present; it does not contact Meta or verify that credentials, IDs, permissions, or the live connection work. Access token, verification token, and app secret values use Pydantic `SecretStr`. Keep `.env` private and use `.env.example` only as a placeholder template.
+
+## WhatsApp webhook (Phase 3B)
+
+Meta webhook verification uses `GET /api/webhooks/whatsapp` with `hub.mode=subscribe`, `hub.verify_token`, and `hub.challenge`. The route compares the supplied token with `WHATSAPP_VERIFY_TOKEN` using a constant-time comparison and returns the challenge as plain text only on success. Missing parameters return 400, a mismatch returns 403, and missing verification configuration returns 503.
+
+Incoming events use `POST /api/webhooks/whatsapp`. The server reads at most 1 MiB of raw request bytes, computes HMAC-SHA256 using `WHATSAPP_APP_SECRET`, and compares it with the `X-Hub-Signature-256` header before parsing JSON. Missing or incorrect signatures return 401; malformed signed JSON returns 400; absent signature configuration returns 503; oversized bodies return 413. The parser supports multiple entries, changes, messages, and statuses. It extracts message identifiers, optional sender and business-scoped IDs, type, text for text messages, timestamp, and receiving phone number ID. Status events are counted separately, and unsupported message types are accepted without text content. Responses contain counts only, never message content.
+
+For local testing, run `python -m pytest tests/test_whatsapp_webhook.py tests/test_webhook_app.py`. The tests use synthetic secrets and payloads and make no Meta requests. To exercise verification manually against a local server, set a test-only `WHATSAPP_VERIFY_TOKEN` in `.env`, start the webhook-only application, then request `http://127.0.0.1:8001/api/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token=YOUR_TEST_TOKEN&hub.challenge=local-check`. Do not use real credentials in shell history or screenshots. POST tests should calculate the signature over the exact bytes sent; the automated tests demonstrate this without external services.
+
+Webhook authentication does not provide durable processing. The webhook-only app parses and acknowledges events only; it does not enqueue, persist, deduplicate, or act on them. Duplicate-event handling and durable message processing are required before enabling automated replies or registration actions. No access token is used by these inbound routes. Keep the student CRUD endpoints local; this webhook work does not add authentication or authorization to them. Do not expose the server through a public tunnel during this phase.
+
+Example payload shape (IDs and content are synthetic):
+
+```json
+{
+  "object": "whatsapp_business_account",
+  "entry": [{
+    "id": "business-account-id",
+    "changes": [{
+      "field": "messages",
+      "value": {
+        "metadata": {"phone_number_id": "receiving-phone-id"},
+        "contacts": [{"wa_id": "15550000001", "user_id": "scoped-user-id"}],
+        "messages": [{
+          "id": "wamid.synthetic-1",
+          "from": "15550000001",
+          "timestamp": "1700000000",
+          "type": "text",
+          "text": {"body": "Synthetic hello"}
+        }],
+        "statuses": [{"id": "wamid.outbound-1", "status": "delivered", "timestamp": "1700000001"}]
+      }
+    }]
+  }]
+}
+```
 
 ## Student profile data
 
