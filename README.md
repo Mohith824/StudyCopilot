@@ -85,6 +85,28 @@ For local testing, run `python -m pytest tests/test_whatsapp_webhook.py tests/te
 
 Webhook authentication does not provide durable processing. The webhook-only app parses and acknowledges events only; it does not enqueue, persist, deduplicate, or act on them. Duplicate-event handling and durable message processing are required before enabling automated replies or registration actions. No access token is used by these inbound routes. Keep the student CRUD endpoints local; this webhook work does not add authentication or authorization to them. Do not expose the server through a public tunnel during this phase.
 
+## Outgoing WhatsApp messaging service (Phase 3C)
+
+`WhatsAppMessagingService` sends text or approved template messages through the Graph API endpoint constructed from `WHATSAPP_API_VERSION` and `WHATSAPP_PHONE_NUMBER_ID`. It uses `WHATSAPP_ACCESS_TOKEN` as a bearer header, a 10-second HTTPX timeout, and returns the first accepted message ID. It is a service only; there is no public send-message route and incoming webhook events are not connected to it.
+
+Run mocked messaging tests with:
+
+```powershell
+python -m pytest tests/test_whatsapp_messaging.py
+```
+
+For a deliberate live test, ensure your private `.env` contains the access token, phone number ID, and API version. In Meta's WhatsApp Manager, use a template that is approved and available for your sender, and use an opted-in, verified test recipient in international digits-only form (country code included, no plus sign). Then run:
+
+```powershell
+python scripts/send_whatsapp_template.py --recipient 15551234567 --template approved_template_name --language en_US
+```
+
+Replace both example arguments with your approved template and test recipient. The script asks you to type `SEND` before making the live request. It prints only the accepted WhatsApp message ID. The recipient is never hardcoded in the script. Do not run this against an unverified or non-consenting recipient.
+
+The service accepts plain text through `send_text`, but WhatsApp's customer service window limits when free-form messages may be sent. Under the current Business Messaging Policy, a business may reply without a template while the 24-hour customer service window is open; outside that window, only approved Message Templates may be sent. Recipients must opt in to subsequent messages. Check Meta's [WhatsApp Business Messaging Policy](https://whatsappbusiness.com/policy/) and current template status before sending. The endpoint's acceptance response does not mean a message was delivered; delivery status arrives separately by webhook.
+
+Timeouts and network errors are surfaced as uncertain outcomes and are never automatically retried, since Meta may have accepted a request before the connection failed. Rate limits, token failures, invalid recipient errors, other API failures, and malformed success responses have distinct safe error types. The service does not log request bodies, credentials, or phone numbers. Durable event storage and duplicate-message protection must be implemented before using incoming events to trigger replies or registration actions.
+
 Example payload shape (IDs and content are synthetic):
 
 ```json
