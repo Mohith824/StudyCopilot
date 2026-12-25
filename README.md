@@ -52,6 +52,21 @@ python -m pytest
 
 The application uses PyMongo's asynchronous `AsyncMongoClient`. Copy `.env.example` to `.env` and set `MONGODB_URI` to your Atlas connection string and `MONGODB_DB_NAME` to a database name. Keep `.env` private; it is ignored by Git. Startup creates one pooled client, performs a ping and creates the unique student phone index. Shutdown closes the client. Without a configured or reachable database, `/` and `/health` remain usable while database-dependent routes return HTTP 503.
 
+## WhatsApp Cloud API configuration (Phase 3A)
+
+WhatsApp settings are optional; the backend continues to run without them. Copy the blank WhatsApp entries from `.env.example` into your private `.env` and fill them in only when you have credentials from your Meta app:
+
+| Variable | Purpose |
+| --- | --- |
+| `WHATSAPP_ACCESS_TOKEN` | Credential used by future Cloud API requests. Stored as a secret value and masked in its representation. |
+| `WHATSAPP_PHONE_NUMBER_ID` | Meta identifier for the WhatsApp phone number used by the app. |
+| `WHATSAPP_BUSINESS_ACCOUNT_ID` | Meta WhatsApp Business Account identifier. |
+| `WHATSAPP_VERIFY_TOKEN` | App-chosen token intended for future webhook verification. |
+| `WHATSAPP_APP_SECRET` | Meta app secret intended for future webhook signature validation. Stored as a secret value and masked in its representation. |
+| `WHATSAPP_API_VERSION` | Graph API version segment used by future requests, such as the version selected for your Meta app. |
+
+Set all six values for `settings.whatsapp_configuration_ready()` to return `True`. This reports only that the settings are present; it does not contact Meta or verify that credentials, IDs, permissions, or the live connection work. Access token, verification token, and app secret values use Pydantic `SecretStr` and are not exposed through API routes or logged by this configuration helper. Keep `.env` private and use `.env.example` only as a placeholder template. No WhatsApp webhook or messaging endpoints are implemented in this phase.
+
 ## Student profile data
 
 Each `students` document contains `name`, unique normalized `phone_number`, `department`, `semester` (supported range 1–12), `subjects`, IANA `timezone`, `preferences` (`study_start`, `study_end`, `language`), and UTC-aware `created_at` and `updated_at`. MongoDB stores an ObjectId in `_id`; API responses expose it as the string `id`. Phone numbers are not authentication identities.
