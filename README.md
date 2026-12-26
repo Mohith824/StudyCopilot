@@ -13,7 +13,7 @@ Study planning, task management, reminders, and conversational assistance.
 FastAPI, Gemini, LangGraph, MongoDB, WhatsApp Cloud API, Trello, and a persistent scheduling mechanism.
 
 ## Current development status
-Phase 3D.1: optional asynchronous MongoDB connection, local student profile CRUD API, an isolated WhatsApp webhook application, and durable idempotent storage for authenticated incoming messages. Student endpoints are for local development and must not be publicly exposed before authentication and authorization are implemented.
+Phase 3D.2: optional asynchronous MongoDB connection, local student profile CRUD API, an isolated WhatsApp webhook application, durable incoming message storage, and a separately launched background worker. Student endpoints are for local development and must not be publicly exposed before authentication and authorization are implemented.
 
 StudyPilot is an academic project exploring how an AI assistant can help students organize their productivity. WhatsApp platform eligibility and message template restrictions are deployment considerations; approval must not be assumed.
 
@@ -169,3 +169,25 @@ Malformed IDs return 400, missing profiles 404, duplicate phone numbers 409, inv
 The default `python -m pytest` suite uses isolated in-memory test doubles and does not require Atlas credentials or modify database data. Live persistence verification requires a configured `.env`; use only synthetic records in a dedicated test database. No live MongoDB integration test is enabled by default.
 
 The connection pool belongs to the application lifespan: startup creates the client, checks readiness, and ensures the unique phone index; shutdown closes the client. `/health` checks whether the application process is responding. `/health/db` checks whether the configured database can respond to a ping.
+
+## Incoming message worker (Phase 3D.2)
+
+The webhook stores authenticated production messages with `processing_status=received`. A standalone worker claims due records with MongoDB `find_one_and_update`, assigning a random claim token, worker ID, incremented attempt count, and UTC lease expiration. The compound unique message index remains unchanged. The worker is never started by either FastAPI application.
+
+Run the worker separately from the project directory after configuring `MONGODB_URI` and `MONGODB_DB_NAME` in the private `.env`:
+
+```powershell
+python -m app.workers.whatsapp_worker
+```
+
+Worker behavior is configured with `WHATSAPP_WORKER_POLL_INTERVAL_SECONDS` (default `1.0`), `WHATSAPP_WORKER_LEASE_SECONDS` (default `60`), `WHATSAPP_WORKER_MAX_ATTEMPTS` (default `5`), `WHATSAPP_WORKER_RETRY_BASE_SECONDS` (default `2`), and `WHATSAPP_WORKER_RETRY_MAX_SECONDS` (default `300`). These values are also listed in `.env.example`. `Ctrl+C` or process termination requests graceful shutdown after the current processing attempt.
+
+The lifecycle is `received → processing → completed`. A placeholder processor accepts nonempty text messages and completes them without replying, identifying students, or changing profiles. Unsupported types and processor errors are stored only as sanitized error codes. Failures below the attempt limit return to `received` with capped exponential backoff; reaching the limit sets terminal `failed`. Expired leases are recovered: eligible records become due again, while exhausted records become failed. Completion and failure updates require the current claim token and an unexpired lease, preventing an expired worker from overwriting a newer claim.
+
+Run worker tests with synthetic records and an in-memory Mongo-like test double:
+
+```powershell
+python -m pytest tests/test_whatsapp_worker.py tests/test_whatsapp_storage.py
+```
+
+This is at-least-once processing, not exactly-once processing. A worker can perform work and crash before recording completion. The current placeholder has no external side effects; any future external operation will need its own idempotency protection. Retries are bounded, and records that exhaust attempts remain available for inspection or future operator tooling. No automatic WhatsApp replies, student matching, registration, AI, voice handling, or reminders are implemented.

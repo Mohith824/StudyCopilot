@@ -104,12 +104,12 @@ def test_duplicate_redelivery_does_not_overwrite_processing_state():
     first = post_payload(payload)
     assert first.status_code == 200
     record = repository.records[(TEST_PHONE, "wamid-incoming-1")]
-    repository.records[(TEST_PHONE, "wamid-incoming-1")] = record.model_copy(update={"processing_status": "processed"})
+    repository.records[(TEST_PHONE, "wamid-incoming-1")] = record.model_copy(update={"processing_status": "completed"})
 
     duplicate = post_payload(payload)
     assert duplicate.status_code == 200
     assert duplicate.json()["duplicates"] == 1
-    assert repository.records[(TEST_PHONE, "wamid-incoming-1")].processing_status == "processed"
+    assert repository.records[(TEST_PHONE, "wamid-incoming-1")].processing_status == "completed"
 
 
 def test_multiple_messages_are_stored_individually():
@@ -179,11 +179,11 @@ def test_database_dependency_unavailable_returns_503(monkeypatch):
 class FakeMongoCollection:
     def __init__(self):
         self.documents = {}
-        self.index_args = None
+        self.index_args = []
         self.lock = asyncio.Lock()
 
     async def create_index(self, keys, **kwargs):
-        self.index_args = (keys, kwargs)
+        self.index_args.append((keys, kwargs))
         return kwargs.get("name")
 
     async def insert_one(self, document):
@@ -213,7 +213,7 @@ async def test_repository_creates_compound_unique_index_and_concurrent_duplicate
     collection = FakeMongoCollection()
     repo = WhatsAppIncomingMessageRepository(FakeMongoDatabase(collection))
     await repo.ensure_indexes()
-    keys, options = collection.index_args
+    keys, options = collection.index_args[0]
     assert keys == [("receiving_phone_number_id", 1), ("whatsapp_message_id", 1)]
     assert options["unique"] is True
 

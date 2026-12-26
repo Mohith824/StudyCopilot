@@ -1,6 +1,6 @@
 """Application settings loaded from environment variables or a local .env file."""
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -16,6 +16,11 @@ class Settings(BaseSettings):
     whatsapp_verify_token: SecretStr | None = None
     whatsapp_app_secret: SecretStr | None = None
     whatsapp_api_version: str | None = None
+    whatsapp_worker_poll_interval_seconds: float = Field(default=1.0, gt=0)
+    whatsapp_worker_lease_seconds: int = Field(default=60, ge=1)
+    whatsapp_worker_max_attempts: int = Field(default=5, ge=1)
+    whatsapp_worker_retry_base_seconds: int = Field(default=2, ge=1)
+    whatsapp_worker_retry_max_seconds: int = Field(default=300, ge=1)
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
 

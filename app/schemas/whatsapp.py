@@ -84,9 +84,22 @@ class StoredWhatsAppIncomingMessage(BaseModel):
     text_content: str | None = None
     original_message_timestamp: datetime | None = None
     received_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-    processing_status: Literal["received", "processing", "processed", "failed"] = "received"
+    processing_status: Literal["received", "processing", "completed", "failed"] = "received"
+    attempt_count: int = Field(default=0, ge=0)
+    processing_lease_expires_at: datetime | None = None
+    claim_token: str | None = None
+    worker_id: str | None = None
+    next_retry_at: datetime | None = None
+    completed_at: datetime | None = None
+    error_info: str | None = Field(default=None, max_length=64)
 
-    @field_validator("original_message_timestamp", "received_at")
+    @field_validator(
+        "original_message_timestamp",
+        "received_at",
+        "processing_lease_expires_at",
+        "next_retry_at",
+        "completed_at",
+    )
     @classmethod
     def require_utc_aware(cls, value: datetime | None) -> datetime | None:
         if value is not None:
