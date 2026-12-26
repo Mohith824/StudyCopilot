@@ -47,6 +47,10 @@ class AtomicMemoryCollection:
                 if not any(AtomicMemoryCollection._matches(document, clause) for clause in expected):
                     return False
                 continue
+            if key == "$and":
+                if not all(AtomicMemoryCollection._matches(document, clause) for clause in expected):
+                    return False
+                continue
             actual = document.get(key, _MISSING)
             if isinstance(expected, dict):
                 for operator, value in expected.items():

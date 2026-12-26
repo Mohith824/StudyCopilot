@@ -65,11 +65,20 @@ class WhatsAppIncomingMessageRepository:
         return await self.collection.find_one_and_update(
             {
                 "processing_status": "received",
-                "attempt_count": {"$lt": max_attempts},
-                "$or": [
-                    {"next_retry_at": {"$exists": False}},
-                    {"next_retry_at": None},
-                    {"next_retry_at": {"$lte": now}},
+                "$and": [
+                    {
+                        "$or": [
+                            {"attempt_count": {"$lt": max_attempts}},
+                            {"attempt_count": {"$exists": False}},
+                        ]
+                    },
+                    {
+                        "$or": [
+                            {"next_retry_at": {"$exists": False}},
+                            {"next_retry_at": None},
+                            {"next_retry_at": {"$lte": now}},
+                        ]
+                    },
                 ],
             },
             {
@@ -92,6 +101,9 @@ class WhatsAppIncomingMessageRepository:
         whatsapp_message_id: str,
         claim_token: str,
         *,
+        identification_status: str = "not_attempted",
+        matched_student_id: str | None = None,
+        identity_linkage_status: str = "unverified",
         now: datetime | None = None,
     ) -> bool:
         now = now or datetime.now(timezone.utc)
@@ -104,7 +116,13 @@ class WhatsAppIncomingMessageRepository:
                 "processing_lease_expires_at": {"$gt": now},
             },
             {
-                "$set": {"processing_status": "completed", "completed_at": now},
+                "$set": {
+                    "processing_status": "completed",
+                    "completed_at": now,
+                    "identification_status": identification_status,
+                    "matched_student_id": matched_student_id,
+                    "identity_linkage_status": identity_linkage_status,
+                },
                 "$unset": {
                     "claim_token": "",
                     "worker_id": "",

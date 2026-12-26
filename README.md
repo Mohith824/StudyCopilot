@@ -13,7 +13,7 @@ Study planning, task management, reminders, and conversational assistance.
 FastAPI, Gemini, LangGraph, MongoDB, WhatsApp Cloud API, Trello, and a persistent scheduling mechanism.
 
 ## Current development status
-Phase 3D.2: optional asynchronous MongoDB connection, local student profile CRUD API, an isolated WhatsApp webhook application, durable incoming message storage, and a separately launched background worker. Student endpoints are for local development and must not be publicly exposed before authentication and authorization are implemented.
+Phase 3D.3: optional asynchronous MongoDB connection, local student profile CRUD API, isolated WhatsApp webhook intake, durable incoming message storage, a separately launched worker, and internal student profile matching. Student endpoints are for local development and must not be publicly exposed before authentication and authorization are implemented.
 
 StudyPilot is an academic project exploring how an AI assistant can help students organize their productivity. WhatsApp platform eligibility and message template restrictions are deployment considerations; approval must not be assumed.
 
@@ -182,7 +182,7 @@ python -m app.workers.whatsapp_worker
 
 Worker behavior is configured with `WHATSAPP_WORKER_POLL_INTERVAL_SECONDS` (default `1.0`), `WHATSAPP_WORKER_LEASE_SECONDS` (default `60`), `WHATSAPP_WORKER_MAX_ATTEMPTS` (default `5`), `WHATSAPP_WORKER_RETRY_BASE_SECONDS` (default `2`), and `WHATSAPP_WORKER_RETRY_MAX_SECONDS` (default `300`). These values are also listed in `.env.example`. `Ctrl+C` or process termination requests graceful shutdown after the current processing attempt.
 
-The lifecycle is `received → processing → completed`. A placeholder processor accepts nonempty text messages and completes them without replying, identifying students, or changing profiles. Unsupported types and processor errors are stored only as sanitized error codes. Failures below the attempt limit return to `received` with capped exponential backoff; reaching the limit sets terminal `failed`. Expired leases are recovered: eligible records become due again, while exhausted records become failed. Completion and failure updates require the current claim token and an unexpired lease, preventing an expired worker from overwriting a newer claim.
+The lifecycle is `received → processing → completed`. The worker checks identity and then a placeholder processor accepts nonempty text messages. It sends no replies and changes no student profiles. Unsupported types and processor errors are stored only as sanitized error codes. Failures below the attempt limit return to `received` with capped exponential backoff; reaching the limit sets terminal `failed`. Expired leases are recovered: eligible records become due again, while exhausted records become failed. Completion and failure updates require the current claim token and an unexpired lease, preventing an expired worker from overwriting a newer claim.
 
 Run worker tests with synthetic records and an in-memory Mongo-like test double:
 
@@ -190,4 +190,22 @@ Run worker tests with synthetic records and an in-memory Mongo-like test double:
 python -m pytest tests/test_whatsapp_worker.py tests/test_whatsapp_storage.py
 ```
 
-This is at-least-once processing, not exactly-once processing. A worker can perform work and crash before recording completion. The current placeholder has no external side effects; any future external operation will need its own idempotency protection. Retries are bounded, and records that exhaust attempts remain available for inspection or future operator tooling. No automatic WhatsApp replies, student matching, registration, AI, voice handling, or reminders are implemented.
+This is at-least-once processing, not exactly-once processing. A worker can perform work and crash before recording completion. The current placeholder has no external side effects; any future external operation will need its own idempotency protection. Retries are bounded, and records that exhaust attempts remain available for inspection or future operator tooling. No automatic WhatsApp replies, registration, AI, voice handling, or reminders are implemented.
+
+## Internal student identification (Phase 3D.3)
+
+During worker processing, the sender phone number is normalized with the same shared `normalize_phone` function used when student records are created or updated. The student repository searches for up to two normalized matches so legacy ambiguity is detected even though the normal unique phone index should prevent duplicates. A phone match stores only the student ID and the outcome `existing_student_profile_match`; no name, department, or other profile data is copied into the message or returned to WhatsApp. A phone match is marked `unverified`: it does not prove control of the number or authorize disclosure of student information.
+
+Other outcomes are `unknown_student`, `missing_sender_identity`, and `identity_conflict_or_ambiguity`. Webhook contact parsing associates a contact only when its `wa_id` matches that message's `from` value. It does not fall back to the first contact. Missing, mismatched, duplicate, or conflicting contact identities are not guessed; conflicts are carried into processing.
+
+Business-scoped WhatsApp IDs are looked up only with the pair `(business_account_id, business_scoped_user_id)` in `whatsapp_student_identity_links`, protected by a compound unique index. Only records explicitly marked verified are considered a verified linkage. This phase has no endpoint or flow that creates verified links, and an unknown scoped ID is never automatically attached to a student. If a verified scoped link and phone match point to different profiles, the outcome is `identity_conflict_or_ambiguity` with no matched student ID.
+
+The worker stores the identification outcome, matched student ID when appropriate, and linkage status in the same token-checked completion update. Completed records are not claimed again after restart. Records written before these identity fields existed remain readable through schema defaults; old `received` records without an attempt counter can still be claimed. The work is idempotent at message claim/completion, but it does not establish verified student ownership.
+
+Run the identity and worker tests with:
+
+```powershell
+python -m pytest tests/test_student_identification.py tests/test_whatsapp_worker.py tests/test_whatsapp_storage.py
+```
+
+For a manual check, use a dedicated test database and a synthetic student profile with a test phone number, then start the webhook app and worker as described above and send a message from that number. Inspect only the message's identification status, matched student ID, and unverified linkage status. Do not use student data or expose the unauthenticated student CRUD API publicly. There is no manual verified-link operation in this phase; verified-link behavior is exercised with test doubles only.

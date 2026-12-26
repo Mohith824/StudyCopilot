@@ -4,6 +4,7 @@ from bson import ObjectId
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from app.database.student_repository import StudentRepository
+from app.services.phone_normalization import normalize_phone
 
 
 class StudentNotFound(Exception):
@@ -16,10 +17,6 @@ class DuplicatePhone(Exception):
 
 class InvalidStudentId(Exception):
     pass
-
-
-def normalize_phone(phone: str) -> str:
-    return "+" + "".join(ch for ch in phone if ch.isdigit())
 
 
 def to_response(document: dict) -> dict:

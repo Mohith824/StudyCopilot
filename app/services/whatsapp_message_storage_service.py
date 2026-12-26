@@ -16,12 +16,14 @@ class WhatsAppMessageStorageService:
         for message in messages:
             record = StoredWhatsAppIncomingMessage(
                 whatsapp_message_id=message.message_id,
+                business_account_id=message.business_account_id,
                 sender_phone_number=message.sender_phone_number,
                 business_scoped_user_id=message.business_scoped_user_id,
                 receiving_phone_number_id=message.receiving_phone_number_id or "",
                 message_type=message.message_type,
                 text_content=message.text_content,
                 original_message_timestamp=original_message_datetime(message.timestamp),
+                identity_conflict=message.identity_conflict,
             )
             if await self.repository.insert_if_new(record):
                 inserted_count += 1

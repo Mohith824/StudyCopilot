@@ -43,20 +43,33 @@ def parse_webhook_payload(
             value = change.value
             phone_number_id = value.metadata.phone_number_id if value.metadata else None
             for message in value.messages:
-                contact = next(
-                    (item for item in value.contacts if item.wa_id == message.from_),
-                    value.contacts[0] if value.contacts else None,
+                contact_matches = [
+                    item for item in value.contacts
+                    if message.from_ is not None and item.wa_id == message.from_
+                ]
+                contact = contact_matches[0] if len(contact_matches) == 1 else None
+                message_user_ids = {
+                    item for item in (message.from_user_id, message.user_id) if item
+                }
+                identity_conflict = len(contact_matches) > 1 or len(message_user_ids) > 1
+                if message.from_ is not None and value.contacts and not contact_matches:
+                    identity_conflict = True
+                if contact and message_user_ids and contact.user_id and contact.user_id not in message_user_ids:
+                    identity_conflict = True
+                scoped_user_id = (
+                    next(iter(message_user_ids)) if message_user_ids else (contact.user_id if contact else None)
                 )
                 messages.append(
                     IncomingWhatsAppMessage(
                         message_id=message.id,
                         business_account_id=entry.id,
                         sender_phone_number=message.from_,
-                        business_scoped_user_id=message.user_id or (contact.user_id if contact else None),
+                        business_scoped_user_id=None if identity_conflict else scoped_user_id,
                         message_type=message.type,
                         text_content=message.text.body if message.type == "text" and message.text else None,
                         timestamp=message.timestamp,
                         receiving_phone_number_id=phone_number_id,
+                        identity_conflict=identity_conflict,
                     )
                 )
             for status in value.statuses:

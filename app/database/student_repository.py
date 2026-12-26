@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 from bson import ObjectId
 from pymongo import ASCENDING
 
+from app.services.phone_normalization import normalize_phone
+
 
 class StudentRepository:
     def __init__(self, database):
@@ -24,7 +26,12 @@ class StudentRepository:
         return await self.collection.find_one({"_id": student_id})
 
     async def get_student_by_phone(self, phone_number: str) -> dict | None:
-        return await self.collection.find_one({"phone_number": phone_number})
+        return await self.collection.find_one({"phone_number": normalize_phone(phone_number)})
+
+    async def find_students_by_normalized_phone(self, phone_number: str) -> list[dict]:
+        """Find at most two matching profiles to detect legacy duplicate ambiguity."""
+        cursor = self.collection.find({"phone_number": normalize_phone(phone_number)})
+        return await cursor.to_list(length=2)
 
     async def update_student(self, student_id: ObjectId, changes: dict) -> dict | None:
         if not changes:

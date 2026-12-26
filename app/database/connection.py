@@ -10,6 +10,7 @@ from pymongo import AsyncMongoClient
 from pymongo.errors import PyMongoError
 
 from app.config import settings
+from app.database.whatsapp_student_identity_repository import WhatsAppStudentIdentityRepository
 from app.database.whatsapp_incoming_message_repository import WhatsAppIncomingMessageRepository
 
 
@@ -44,6 +45,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             if getattr(app.state, "initialize_student_indexes", True):
                 await app.state.database["students"].create_index("phone_number", unique=True)
             await WhatsAppIncomingMessageRepository(app.state.database).ensure_indexes()
+            await WhatsAppStudentIdentityRepository(app.state.database).ensure_indexes()
             app.state.database_available = True
         except (PyMongoError, OSError, ValueError):
             app.state.database_available = False

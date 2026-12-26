@@ -20,6 +20,7 @@ class WhatsAppMessage(WhatsAppModel):
     from_: str | None = Field(default=None, alias="from")
     timestamp: str | None = None
     user_id: str | None = None
+    from_user_id: str | None = None
     text: WhatsAppText | None = None
 
 
@@ -71,12 +72,14 @@ class IncomingWhatsAppMessage(BaseModel):
     text_content: str | None = None
     timestamp: str | None = None
     receiving_phone_number_id: str | None = None
+    identity_conflict: bool = False
 
 
 class StoredWhatsAppIncomingMessage(BaseModel):
     """Minimal validated durable record for an authenticated incoming message."""
 
     whatsapp_message_id: str = Field(min_length=1)
+    business_account_id: str | None = None
     sender_phone_number: str | None = None
     business_scoped_user_id: str | None = None
     receiving_phone_number_id: str = Field(min_length=1)
@@ -92,6 +95,16 @@ class StoredWhatsAppIncomingMessage(BaseModel):
     next_retry_at: datetime | None = None
     completed_at: datetime | None = None
     error_info: str | None = Field(default=None, max_length=64)
+    identification_status: Literal[
+        "not_attempted",
+        "existing_student_profile_match",
+        "unknown_student",
+        "missing_sender_identity",
+        "identity_conflict_or_ambiguity",
+    ] = "not_attempted"
+    matched_student_id: str | None = None
+    identity_linkage_status: Literal["unverified", "verified"] = "unverified"
+    identity_conflict: bool = False
 
     @field_validator(
         "original_message_timestamp",

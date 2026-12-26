@@ -5,6 +5,10 @@ from uuid import uuid4
 from app.config import Settings, settings
 from app.database.whatsapp_incoming_message_repository import WhatsAppIncomingMessageRepository
 from app.schemas.whatsapp import StoredWhatsAppIncomingMessage
+from app.services.student_identification_service import (
+    StudentIdentificationResult,
+    StudentIdentificationService,
+)
 
 
 class MessageProcessingError(Exception):
@@ -30,11 +34,13 @@ class WhatsAppMessageProcessingService:
         self,
         repository: WhatsAppIncomingMessageRepository,
         processor: PlaceholderMessageProcessor | None = None,
+        student_identification_service: StudentIdentificationService | None = None,
         config: Settings = settings,
         worker_id: str | None = None,
     ):
         self.repository = repository
         self.processor = processor or PlaceholderMessageProcessor()
+        self.student_identification_service = student_identification_service
         self.config = config
         self.worker_id = worker_id or f"worker-{uuid4().hex}"
 
@@ -54,6 +60,20 @@ class WhatsAppMessageProcessingService:
         message = StoredWhatsAppIncomingMessage.model_validate(claimed)
         identity = (message.receiving_phone_number_id, message.whatsapp_message_id, message.claim_token)
         try:
+            identification = (
+                await self.student_identification_service.identify(message)
+                if self.student_identification_service is not None
+                else self._identity_without_repository(message)
+            )
+        except Exception:
+            await self.repository.record_failure(
+                identity[0], identity[1], identity[2] or "", "identity_lookup_failed",
+                max_attempts=self.config.whatsapp_worker_max_attempts,
+                base_retry_seconds=self.config.whatsapp_worker_retry_base_seconds,
+                max_retry_seconds=self.config.whatsapp_worker_retry_max_seconds,
+            )
+            return True
+        try:
             await self.processor.process(message)
         except MessageProcessingError as exc:
             await self.repository.record_failure(
@@ -70,5 +90,20 @@ class WhatsAppMessageProcessingService:
                 max_retry_seconds=self.config.whatsapp_worker_retry_max_seconds,
             )
         else:
-            await self.repository.mark_completed(identity[0], identity[1], identity[2] or "")
+            await self.repository.mark_completed(
+                identity[0],
+                identity[1],
+                identity[2] or "",
+                identification_status=identification.status,
+                matched_student_id=identification.matched_student_id,
+                identity_linkage_status=identification.linkage_status,
+            )
         return True
+
+    @staticmethod
+    def _identity_without_repository(message: StoredWhatsAppIncomingMessage) -> StudentIdentificationResult:
+        if message.identity_conflict:
+            return StudentIdentificationResult(status="identity_conflict_or_ambiguity")
+        if not message.sender_phone_number and not message.business_scoped_user_id:
+            return StudentIdentificationResult(status="missing_sender_identity")
+        return StudentIdentificationResult(status="unknown_student")

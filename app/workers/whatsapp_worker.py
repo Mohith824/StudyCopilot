@@ -8,8 +8,11 @@ from uuid import uuid4
 from pymongo import AsyncMongoClient
 
 from app.config import settings
+from app.database.student_repository import StudentRepository
 from app.database.whatsapp_incoming_message_repository import WhatsAppIncomingMessageRepository
+from app.database.whatsapp_student_identity_repository import WhatsAppStudentIdentityRepository
 from app.services.whatsapp_message_processing_service import WhatsAppMessageProcessingService
+from app.services.student_identification_service import StudentIdentificationService
 
 
 async def run_worker_loop(processing_service, stop_event: asyncio.Event, polling_interval: float) -> None:
@@ -42,8 +45,17 @@ async def run_database_worker(stop_event: asyncio.Event) -> None:
         database = client[settings.mongodb_db_name]
         repository = WhatsAppIncomingMessageRepository(database)
         await repository.ensure_indexes()
+        student_repository = StudentRepository(database)
+        await student_repository.ensure_indexes()
+        identity_repository = WhatsAppStudentIdentityRepository(database)
+        await identity_repository.ensure_indexes()
         worker_id = f"{socket.gethostname()}-{uuid4().hex[:12]}"
-        service = WhatsAppMessageProcessingService(repository, worker_id=worker_id)
+        identification_service = StudentIdentificationService(student_repository, identity_repository)
+        service = WhatsAppMessageProcessingService(
+            repository,
+            student_identification_service=identification_service,
+            worker_id=worker_id,
+        )
         await run_worker_loop(service, stop_event, settings.whatsapp_worker_poll_interval_seconds)
     finally:
         await client.close()
