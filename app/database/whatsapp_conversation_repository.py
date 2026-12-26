@@ -1,0 +1,219 @@
+"""Asynchronous MongoDB persistence for scoped WhatsApp conversations."""
+
+from datetime import datetime, timedelta, timezone
+
+from pymongo import ASCENDING, ReturnDocument
+from pymongo.errors import DuplicateKeyError
+
+from app.schemas.whatsapp_conversation import (
+    ConversationIdentity,
+    ConversationState,
+    TemporaryRegistrationData,
+    WhatsAppConversation,
+)
+
+ACTIVE_STATES = [
+    ConversationState.NEW.value,
+    ConversationState.AWAITING_NAME.value,
+    ConversationState.AWAITING_DEPARTMENT.value,
+    ConversationState.AWAITING_SEMESTER.value,
+    ConversationState.AWAITING_SUBJECTS.value,
+    ConversationState.AWAITING_STUDY_PREFERENCES.value,
+    ConversationState.AWAITING_CONFIRMATION.value,
+]
+
+
+class WhatsAppConversationRepository:
+    def __init__(self, database):
+        self.collection = database["whatsapp_conversations"]
+
+    async def ensure_indexes(self) -> None:
+        await self.collection.create_index(
+            [
+                ("business_account_id", ASCENDING),
+                ("receiving_phone_number_id", ASCENDING),
+                ("identity_kind", ASCENDING),
+                ("identity_key", ASCENDING),
+            ],
+            unique=True,
+            partialFilterExpression={"is_active": True},
+            name="uq_active_whatsapp_conversation_identity",
+        )
+        await self.collection.create_index(
+            [("is_active", ASCENDING), ("expires_at", ASCENDING)],
+            name="ix_whatsapp_conversation_expiration",
+        )
+
+    async def expire_due_conversations(self, *, now: datetime | None = None) -> int:
+        now = now or datetime.now(timezone.utc)
+        result = await self.collection.update_many(
+            {"is_active": True, "expires_at": {"$lte": now}},
+            {
+                "$set": {
+                    "is_active": False,
+                    "current_state": ConversationState.EXPIRED.value,
+                    "updated_at": now,
+                },
+                "$inc": {"state_version": 1},
+            },
+        )
+        return result.modified_count
+
+    @staticmethod
+    def _identity_query(identity: ConversationIdentity) -> dict:
+        return {
+            "business_account_id": identity.business_account_id,
+            "receiving_phone_number_id": identity.receiving_phone_number_id,
+            "identity_kind": identity.identity_kind,
+            "identity_key": identity.identity_key,
+        }
+
+    async def get_active(
+        self,
+        identity: ConversationIdentity,
+        *,
+        now: datetime | None = None,
+    ) -> WhatsAppConversation | None:
+        now = now or datetime.now(timezone.utc)
+        await self.expire_due_conversations(now=now)
+        document = await self.collection.find_one(
+            {
+                **self._identity_query(identity),
+                "is_active": True,
+                "expires_at": {"$gt": now},
+            }
+        )
+        return WhatsAppConversation.model_validate(document) if document else None
+
+    async def create_or_get_active(
+        self,
+        conversation: WhatsAppConversation,
+        *,
+        now: datetime | None = None,
+    ) -> tuple[WhatsAppConversation, bool]:
+        now = now or datetime.now(timezone.utc)
+        await self.expire_due_conversations(now=now)
+        try:
+            await self.collection.insert_one(conversation.model_dump(mode="python"))
+            return conversation, True
+        except DuplicateKeyError:
+            existing = await self.collection.find_one(
+                {
+                    "business_account_id": conversation.business_account_id,
+                    "receiving_phone_number_id": conversation.receiving_phone_number_id,
+                    "identity_kind": conversation.identity_kind,
+                    "identity_key": conversation.identity_key,
+                    "is_active": True,
+                    "expires_at": {"$gt": now},
+                }
+            )
+            if existing is None:
+                raise
+            return WhatsAppConversation.model_validate(existing), False
+
+    async def get_by_id(self, conversation_id: str) -> WhatsAppConversation | None:
+        document = await self.collection.find_one({"conversation_id": conversation_id})
+        return WhatsAppConversation.model_validate(document) if document else None
+
+    async def update_state(
+        self,
+        conversation_id: str,
+        *,
+        expected_version: int,
+        message_id: str,
+        next_state: ConversationState,
+        expiration_seconds: int,
+        temporary_registration_data: TemporaryRegistrationData | None = None,
+        now: datetime | None = None,
+    ) -> WhatsAppConversation | None:
+        now = now or datetime.now(timezone.utc)
+        changes = {
+            "current_state": next_state.value,
+            "is_active": next_state in {
+                ConversationState.NEW,
+                ConversationState.AWAITING_NAME,
+                ConversationState.AWAITING_DEPARTMENT,
+                ConversationState.AWAITING_SEMESTER,
+                ConversationState.AWAITING_SUBJECTS,
+                ConversationState.AWAITING_STUDY_PREFERENCES,
+                ConversationState.AWAITING_CONFIRMATION,
+            },
+            "last_processed_message_id": message_id,
+            "updated_at": now,
+            "expires_at": now + timedelta(seconds=expiration_seconds),
+        }
+        if temporary_registration_data is not None:
+            changes["temporary_registration_data"] = temporary_registration_data.model_dump(mode="python")
+        return await self._conditional_update(
+            conversation_id,
+            expected_version=expected_version,
+            message_id=message_id,
+            changes=changes,
+            now=now,
+        )
+
+    async def reset(
+        self,
+        conversation_id: str,
+        *,
+        expected_version: int,
+        message_id: str,
+        expiration_seconds: int,
+        now: datetime | None = None,
+    ) -> WhatsAppConversation | None:
+        now = now or datetime.now(timezone.utc)
+        changes = {
+            "current_state": ConversationState.NEW.value,
+            "temporary_registration_data": TemporaryRegistrationData().model_dump(mode="python"),
+            "last_processed_message_id": message_id,
+            "updated_at": now,
+            "expires_at": now + timedelta(seconds=expiration_seconds),
+        }
+        return await self._conditional_update(
+            conversation_id,
+            expected_version=expected_version,
+            message_id=message_id,
+            changes=changes,
+            now=now,
+        )
+
+    async def cancel(
+        self,
+        conversation_id: str,
+        *,
+        expected_version: int,
+        message_id: str,
+        expiration_seconds: int,
+        now: datetime | None = None,
+    ) -> WhatsAppConversation | None:
+        return await self.update_state(
+            conversation_id,
+            expected_version=expected_version,
+            message_id=message_id,
+            next_state=ConversationState.CANCELLED,
+            expiration_seconds=expiration_seconds,
+            temporary_registration_data=TemporaryRegistrationData(),
+            now=now,
+        )
+
+    async def _conditional_update(
+        self,
+        conversation_id: str,
+        *,
+        expected_version: int,
+        message_id: str,
+        changes: dict,
+        now: datetime,
+    ) -> WhatsAppConversation | None:
+        return_document = await self.collection.find_one_and_update(
+            {
+                "conversation_id": conversation_id,
+                "is_active": True,
+                "expires_at": {"$gt": now},
+                "state_version": expected_version,
+                "processed_message_ids": {"$ne": message_id},
+            },
+            {"$set": changes, "$inc": {"state_version": 1}, "$addToSet": {"processed_message_ids": message_id}},
+            return_document=ReturnDocument.AFTER,
+        )
+        return WhatsAppConversation.model_validate(return_document) if return_document else None

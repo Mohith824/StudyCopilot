@@ -13,7 +13,7 @@ Study planning, task management, reminders, and conversational assistance.
 FastAPI, Gemini, LangGraph, MongoDB, WhatsApp Cloud API, Trello, and a persistent scheduling mechanism.
 
 ## Current development status
-Phase 3D.3: optional asynchronous MongoDB connection, local student profile CRUD API, isolated WhatsApp webhook intake, durable incoming message storage, a separately launched worker, and internal student profile matching. Student endpoints are for local development and must not be publicly exposed before authentication and authorization are implemented.
+Phase 3E.1: optional asynchronous MongoDB connection, local student profile CRUD API, isolated WhatsApp webhook intake, durable incoming message storage, a separately launched worker, internal student profile matching, and persistent conversation state primitives. Student endpoints are for local development and must not be publicly exposed before authentication and authorization are implemented.
 
 StudyPilot is an academic project exploring how an AI assistant can help students organize their productivity. WhatsApp platform eligibility and message template restrictions are deployment considerations; approval must not be assumed.
 
@@ -209,3 +209,25 @@ python -m pytest tests/test_student_identification.py tests/test_whatsapp_worker
 ```
 
 For a manual check, use a dedicated test database and a synthetic student profile with a test phone number, then start the webhook app and worker as described above and send a message from that number. Inspect only the message's identification status, matched student ID, and unverified linkage status. Do not use student data or expose the unauthenticated student CRUD API publicly. There is no manual verified-link operation in this phase; verified-link behavior is exercised with test doubles only.
+
+## Persistent conversation state (Phase 3E.1)
+
+Conversation state is stored separately in MongoDB's `whatsapp_conversations` collection. Each document has a conversation ID, business account and receiving phone IDs, optional sender phone and business-scoped user ID, a typed identity key, optional verified student link, current state, temporary registration data, UTC creation/update/expiration times, state version, and processed message IDs. Temporary registration data remains separate from permanent student profiles.
+
+The state path is `new → awaiting_name → awaiting_department → awaiting_semester → awaiting_subjects → awaiting_study_preferences → awaiting_confirmation → completed`. Any active state may be cancelled. Completed, cancelled, and expired conversations are terminal. Reset returns an active conversation to `new` and clears its temporary data. These are state management primitives only; no registration questions or replies are connected.
+
+An active conversation identity is scoped by business account and receiving phone number, plus a distinct identity kind and key. A business-scoped WhatsApp user ID is keyed together with its business account and is never treated as a phone number or global identifier. If there is no scoped user ID, the normalized international phone number is used under its own `phone_number` identity kind. A compound partial unique index prevents concurrent creation of multiple active conversations for the same scoped identity. Phone and scoped-user identities do not alias each other.
+
+State changes use an expected `state_version` and an atomic conditional MongoDB update. The update also records the message ID in the conversation's processed-message set and as `last_processed_message_id`, so concurrent updates conflict and a duplicate message cannot advance state twice. Conversation retrieval marks due records `expired`; a later message may create a new conversation for that identity. Normal state changes refresh the inactivity expiration using `WHATSAPP_CONVERSATION_EXPIRATION_SECONDS` (default 86400 seconds).
+
+An existing phone-number profile match is not verified ownership and never sets `linked_student_id`. A linked student ID can be placed on a conversation only when the internal identification result reports a verified business-scoped linkage. This phase has no public API and is not activated by the message worker.
+
+Expiration changes state but does not delete conversation documents or temporary data. No TTL or scheduled deletion is enabled. Decide a retention period and implement deletion for expired conversations and any backups before production use. Conversation identity fields and temporary registration data require restricted database access.
+
+Run the synthetic conversation tests with:
+
+```powershell
+python -m pytest tests/test_whatsapp_conversations.py
+```
+
+For a manual repository check, use a dedicated test database and a temporary local Python script that constructs a `StoredWhatsAppIncomingMessage` with synthetic business, receiving-phone, and sender identifiers, calls `ConversationStateService.get_or_create_for_message`, then calls `advance` with a new synthetic message ID. Inspect the resulting document in `whatsapp_conversations` and verify that `state_version` increments and `expires_at` is UTC-aware. The conversation service is not exposed through HTTP, and the existing worker does not invoke it yet.

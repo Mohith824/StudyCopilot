@@ -1,0 +1,231 @@
+"""Conversation identity resolution and optimistic state transition service."""
+
+from datetime import datetime, timedelta, timezone
+
+from app.database.whatsapp_conversation_repository import WhatsAppConversationRepository
+from app.schemas.whatsapp import StoredWhatsAppIncomingMessage
+from app.schemas.whatsapp_conversation import (
+    ConversationIdentity,
+    ConversationState,
+    TemporaryRegistrationData,
+    WhatsAppConversation,
+)
+from app.services.phone_normalization import normalize_phone
+from app.services.student_identification_service import StudentIdentificationResult
+
+
+class ConversationError(Exception):
+    """Base class for safe conversation-management errors."""
+
+
+class MissingConversationIdentity(ConversationError):
+    pass
+
+
+class ConflictingConversationIdentity(ConversationError):
+    pass
+
+
+class InvalidConversationTransition(ConversationError):
+    pass
+
+
+class DuplicateConversationMessage(ConversationError):
+    pass
+
+
+class ConcurrentConversationUpdate(ConversationError):
+    pass
+
+
+class ConversationExpired(ConversationError):
+    pass
+
+
+class ConversationStateService:
+    """Persist conversation state without starting registration or sending replies."""
+
+    TRANSITIONS = {
+        ConversationState.NEW: {ConversationState.AWAITING_NAME, ConversationState.CANCELLED},
+        ConversationState.AWAITING_NAME: {ConversationState.AWAITING_DEPARTMENT, ConversationState.CANCELLED},
+        ConversationState.AWAITING_DEPARTMENT: {ConversationState.AWAITING_SEMESTER, ConversationState.CANCELLED},
+        ConversationState.AWAITING_SEMESTER: {ConversationState.AWAITING_SUBJECTS, ConversationState.CANCELLED},
+        ConversationState.AWAITING_SUBJECTS: {
+            ConversationState.AWAITING_STUDY_PREFERENCES,
+            ConversationState.CANCELLED,
+        },
+        ConversationState.AWAITING_STUDY_PREFERENCES: {
+            ConversationState.AWAITING_CONFIRMATION,
+            ConversationState.CANCELLED,
+        },
+        ConversationState.AWAITING_CONFIRMATION: {ConversationState.COMPLETED, ConversationState.CANCELLED},
+    }
+
+    def __init__(self, repository: WhatsAppConversationRepository, expiration_seconds: int = 86_400):
+        if expiration_seconds < 1:
+            raise ValueError("expiration_seconds must be positive")
+        self.repository = repository
+        self.expiration_seconds = expiration_seconds
+
+    @staticmethod
+    def identity_for_message(
+        message: StoredWhatsAppIncomingMessage,
+        identification: StudentIdentificationResult | None = None,
+    ) -> ConversationIdentity:
+        if message.identity_conflict:
+            raise ConflictingConversationIdentity("sender identity is ambiguous")
+        if not message.business_account_id or not message.receiving_phone_number_id:
+            raise MissingConversationIdentity("conversation account scope is missing")
+
+        sender_phone = normalize_phone(message.sender_phone_number) if message.sender_phone_number else None
+        scoped_user_id = message.business_scoped_user_id
+        if scoped_user_id:
+            identity_kind = "business_scoped_user_id"
+            identity_key = scoped_user_id
+        elif sender_phone:
+            identity_kind = "phone_number"
+            identity_key = sender_phone
+        else:
+            raise MissingConversationIdentity("sender has no usable identity")
+
+        verified_student_id = None
+        linkage_status = "unverified"
+        if (
+            identification is not None
+            and identification.status == "existing_student_profile_match"
+            and identification.linkage_status == "verified"
+            and identification.matched_student_id
+        ):
+            verified_student_id = identification.matched_student_id
+            linkage_status = "verified"
+
+        return ConversationIdentity(
+            business_account_id=message.business_account_id,
+            receiving_phone_number_id=message.receiving_phone_number_id,
+            sender_phone_number=sender_phone,
+            business_scoped_user_id=scoped_user_id,
+            identity_kind=identity_kind,
+            identity_key=identity_key,
+            linked_student_id=verified_student_id,
+            identity_linkage_status=linkage_status,
+        )
+
+    async def get_or_create_for_message(
+        self,
+        message: StoredWhatsAppIncomingMessage,
+        *,
+        initial_message_id: str | None = None,
+        identification: StudentIdentificationResult | None = None,
+        now: datetime | None = None,
+    ) -> tuple[WhatsAppConversation, bool]:
+        now = now or datetime.now(timezone.utc)
+        identity = self.identity_for_message(message, identification)
+        existing = await self.repository.get_active(identity, now=now)
+        if existing is not None:
+            if existing.linked_student_id != identity.linked_student_id:
+                raise ConflictingConversationIdentity("verified student linkage changed during an active conversation")
+            return existing, False
+
+        seen_ids = [initial_message_id] if initial_message_id else []
+        conversation = WhatsAppConversation(
+            business_account_id=identity.business_account_id,
+            receiving_phone_number_id=identity.receiving_phone_number_id,
+            sender_phone_number=identity.sender_phone_number,
+            business_scoped_user_id=identity.business_scoped_user_id,
+            identity_kind=identity.identity_kind,
+            identity_key=identity.identity_key,
+            linked_student_id=identity.linked_student_id,
+            identity_linkage_status=identity.identity_linkage_status,
+            created_at=now,
+            updated_at=now,
+            expires_at=now + timedelta(seconds=self.expiration_seconds),
+            last_processed_message_id=initial_message_id,
+            processed_message_ids=seen_ids,
+        )
+        return await self.repository.create_or_get_active(conversation, now=now)
+
+    async def advance(
+        self,
+        conversation: WhatsAppConversation,
+        *,
+        message_id: str,
+        next_state: ConversationState,
+        temporary_registration_data: TemporaryRegistrationData | None = None,
+        now: datetime | None = None,
+    ) -> WhatsAppConversation:
+        now = now or datetime.now(timezone.utc)
+        try:
+            next_state = ConversationState(next_state)
+        except ValueError as exc:
+            raise InvalidConversationTransition("requested conversation state is not recognized") from exc
+        if message_id in conversation.processed_message_ids or message_id == conversation.last_processed_message_id:
+            raise DuplicateConversationMessage("message was already applied to this conversation")
+        if conversation.expires_at <= now or not conversation.is_active:
+            raise ConversationExpired("conversation is no longer active")
+        if next_state not in self.TRANSITIONS.get(conversation.current_state, set()):
+            raise InvalidConversationTransition("requested conversation state transition is not allowed")
+
+        if next_state in {ConversationState.COMPLETED, ConversationState.CANCELLED}:
+            temporary_registration_data = TemporaryRegistrationData()
+        updated = await self.repository.update_state(
+            conversation.conversation_id,
+            expected_version=conversation.state_version,
+            message_id=message_id,
+            next_state=next_state,
+            expiration_seconds=self.expiration_seconds,
+            temporary_registration_data=temporary_registration_data,
+            now=now,
+        )
+        if updated is not None:
+            return updated
+        current = await self.repository.get_by_id(conversation.conversation_id)
+        if current is not None and (
+            message_id in current.processed_message_ids or message_id == current.last_processed_message_id
+        ):
+            raise DuplicateConversationMessage("message was already applied to this conversation")
+        if current is None or not current.is_active or current.expires_at <= now:
+            raise ConversationExpired("conversation is no longer active")
+        raise ConcurrentConversationUpdate("conversation changed while processing this message")
+
+    async def cancel(
+        self,
+        conversation: WhatsAppConversation,
+        *,
+        message_id: str,
+        now: datetime | None = None,
+    ) -> WhatsAppConversation:
+        return await self.advance(
+            conversation,
+            message_id=message_id,
+            next_state=ConversationState.CANCELLED,
+            temporary_registration_data=TemporaryRegistrationData(),
+            now=now,
+        )
+
+    async def reset(
+        self,
+        conversation: WhatsAppConversation,
+        *,
+        message_id: str,
+        now: datetime | None = None,
+    ) -> WhatsAppConversation:
+        now = now or datetime.now(timezone.utc)
+        if message_id in conversation.processed_message_ids or message_id == conversation.last_processed_message_id:
+            raise DuplicateConversationMessage("message was already applied to this conversation")
+        if conversation.expires_at <= now or not conversation.is_active:
+            raise ConversationExpired("conversation is no longer active")
+        updated = await self.repository.reset(
+            conversation.conversation_id,
+            expected_version=conversation.state_version,
+            message_id=message_id,
+            expiration_seconds=self.expiration_seconds,
+            now=now,
+        )
+        if updated is not None:
+            return updated
+        current = await self.repository.get_by_id(conversation.conversation_id)
+        if current is not None and message_id in current.processed_message_ids:
+            raise DuplicateConversationMessage("message was already applied to this conversation")
+        if current is None or not current.is_active or current.expires_at <= now:
+            raise ConversationExpired("conversation is no longer active")
+        raise ConcurrentConversationUpdate("conversation changed while processing this message")

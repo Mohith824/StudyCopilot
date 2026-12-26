@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     whatsapp_worker_max_attempts: int = Field(default=5, ge=1)
     whatsapp_worker_retry_base_seconds: int = Field(default=2, ge=1)
     whatsapp_worker_retry_max_seconds: int = Field(default=300, ge=1)
+    whatsapp_conversation_expiration_seconds: int = Field(default=86_400, ge=1)
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
 

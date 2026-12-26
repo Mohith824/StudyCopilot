@@ -11,6 +11,7 @@ from app.config import settings
 from app.database.student_repository import StudentRepository
 from app.database.whatsapp_incoming_message_repository import WhatsAppIncomingMessageRepository
 from app.database.whatsapp_student_identity_repository import WhatsAppStudentIdentityRepository
+from app.database.whatsapp_conversation_repository import WhatsAppConversationRepository
 from app.services.whatsapp_message_processing_service import WhatsAppMessageProcessingService
 from app.services.student_identification_service import StudentIdentificationService
 
@@ -49,6 +50,7 @@ async def run_database_worker(stop_event: asyncio.Event) -> None:
         await student_repository.ensure_indexes()
         identity_repository = WhatsAppStudentIdentityRepository(database)
         await identity_repository.ensure_indexes()
+        await WhatsAppConversationRepository(database).ensure_indexes()
         worker_id = f"{socket.gethostname()}-{uuid4().hex[:12]}"
         identification_service = StudentIdentificationService(student_repository, identity_repository)
         service = WhatsAppMessageProcessingService(
