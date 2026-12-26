@@ -1,6 +1,9 @@
 """Application settings loaded from environment variables or a local .env file."""
 
-from pydantic import Field, SecretStr
+import re
+from typing import Literal
+
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -22,8 +25,84 @@ class Settings(BaseSettings):
     whatsapp_worker_retry_base_seconds: int = Field(default=2, ge=1)
     whatsapp_worker_retry_max_seconds: int = Field(default=300, ge=1)
     whatsapp_conversation_expiration_seconds: int = Field(default=86_400, ge=1)
+    whatsapp_automatic_replies_enabled: bool = False
+    whatsapp_live_outgoing_delivery_enabled: bool = False
+    whatsapp_outgoing_test_mode: bool = True
+    whatsapp_outgoing_recipient_allowlist: str = ""
+    whatsapp_outgoing_worker_poll_interval_seconds: float = Field(default=1.0, gt=0)
+    whatsapp_outgoing_worker_lease_seconds: int = Field(default=60, ge=1)
+    whatsapp_outgoing_worker_max_attempts: int = Field(default=5, ge=1)
+    whatsapp_outgoing_retry_base_seconds: int = Field(default=10, ge=1)
+    whatsapp_outgoing_retry_max_seconds: int = Field(default=300, ge=1)
+    whatsapp_support_contact: str | None = None
+    whatsapp_runtime_environment: Literal["test", "live"] = "test"
+    whatsapp_live_database_name: str | None = None
+    whatsapp_live_delivery_operator_confirmed: bool = False
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
+
+    @model_validator(mode="after")
+    def prevent_test_live_configuration_mix(self):
+        if self.whatsapp_runtime_environment == "test":
+            if self.whatsapp_live_outgoing_delivery_enabled:
+                raise ValueError("live outgoing delivery cannot be enabled in test environment")
+            if not self.whatsapp_outgoing_test_mode:
+                raise ValueError("test environment must keep WhatsApp outgoing test mode enabled")
+            if self.whatsapp_live_delivery_operator_confirmed:
+                raise ValueError("live delivery confirmation cannot be set in test environment")
+        elif self.whatsapp_outgoing_test_mode:
+            raise ValueError("live environment cannot use WhatsApp outgoing test mode")
+        if self.whatsapp_live_outgoing_delivery_enabled:
+            if not self.whatsapp_automatic_replies_enabled:
+                raise ValueError("live delivery requires automatic replies to be explicitly enabled")
+            if not self.whatsapp_live_delivery_operator_confirmed:
+                raise ValueError("live delivery requires explicit operator confirmation")
+            if not self.mongodb_uri:
+                raise ValueError("live delivery requires an explicitly configured database URI")
+            if not self.whatsapp_live_database_name or self.mongodb_db_name != self.whatsapp_live_database_name:
+                raise ValueError("live delivery database name must match the explicit live database name")
+            if not all((self.whatsapp_phone_number_id, self.whatsapp_business_account_id, self.whatsapp_api_version)):
+                raise ValueError("live delivery requires the WhatsApp account and API configuration")
+            if self.whatsapp_access_token is None or not self.whatsapp_access_token.get_secret_value().strip():
+                raise ValueError("live delivery requires an access token")
+            recipients = [
+                value.strip().removeprefix("+")
+                for value in self.whatsapp_outgoing_recipient_allowlist.split(",")
+                if value.strip()
+            ]
+            if not recipients or not all(re.fullmatch(r"[1-9]\d{7,14}", value) for value in recipients):
+                raise ValueError("live delivery requires a valid explicit recipient allowlist")
+        return self
+
+    def live_outgoing_configuration_ready(self) -> bool:
+        """Check explicit operator, database, scope, and recipient live gates."""
+        allowlist = [
+            value.strip()
+            for value in self.whatsapp_outgoing_recipient_allowlist.split(",")
+            if value.strip()
+        ]
+        normalized_allowlist = [value.removeprefix("+") for value in allowlist]
+        required_text = (
+            self.whatsapp_phone_number_id,
+            self.whatsapp_business_account_id,
+            self.whatsapp_api_version,
+        )
+        token = self.whatsapp_access_token
+        return bool(
+            self.whatsapp_runtime_environment == "live"
+            and self.whatsapp_automatic_replies_enabled
+            and self.whatsapp_live_outgoing_delivery_enabled
+            and not self.whatsapp_outgoing_test_mode
+            and self.whatsapp_live_delivery_operator_confirmed
+            and self.mongodb_uri
+            and self.whatsapp_live_database_name
+            and self.mongodb_db_name == self.whatsapp_live_database_name
+            and all(value and value.strip() for value in required_text)
+            and token is not None
+            and token.get_secret_value().strip()
+            and bool(allowlist)
+            and all(re.fullmatch(r"[1-9]\d{7,14}", value) for value in normalized_allowlist)
+        )
 
     def whatsapp_configuration_ready(self) -> bool:
         """Return whether required WhatsApp settings are present, not connected."""

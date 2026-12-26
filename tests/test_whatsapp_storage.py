@@ -90,10 +90,12 @@ def test_valid_message_is_persisted_with_utc_timestamps():
     assert response.status_code == 200
     assert response.json()["messages_stored"] == 1
     record = repository.records[(TEST_PHONE, "wamid-incoming-1")]
-    assert record.sender_phone_number == "15550000001"
+    assert record.sender_phone_number == "+15550000001"
     assert record.business_scoped_user_id == "business-user-1"
     assert record.text_content == "Synthetic private message"
     assert record.processing_status == "received"
+    assert record.source_authenticated is True
+    assert record.synthetic_source is True  # configured test mode
     assert record.original_message_timestamp == datetime(2023, 11, 14, 22, 13, 20, tzinfo=timezone.utc)
     assert record.received_at.tzinfo is not None
     assert record.received_at.utcoffset().total_seconds() == 0
@@ -110,6 +112,21 @@ def test_duplicate_redelivery_does_not_overwrite_processing_state():
     assert duplicate.status_code == 200
     assert duplicate.json()["duplicates"] == 1
     assert repository.records[(TEST_PHONE, "wamid-incoming-1")].processing_status == "completed"
+
+
+def test_duplicate_redelivery_cannot_clear_synthetic_provenance_after_mode_change(monkeypatch):
+    payload = make_payload([one_text_message()])
+    assert post_payload(payload).status_code == 200
+    record = repository.records[(TEST_PHONE, "wamid-incoming-1")]
+    assert record.synthetic_source is True
+
+    # A later config change and valid duplicate do not update the insert-once row.
+    monkeypatch.setattr(settings, "whatsapp_outgoing_test_mode", False)
+    duplicate = post_payload(payload)
+    assert duplicate.status_code == 200
+    saved = repository.records[(TEST_PHONE, "wamid-incoming-1")]
+    assert saved.synthetic_source is True
+    assert saved.source_authenticated is True
 
 
 def test_multiple_messages_are_stored_individually():
@@ -204,7 +221,7 @@ class FakeMongoDatabase:
         self.collection = collection
 
     def __getitem__(self, name):
-        assert name == "whatsapp_incoming_messages"
+        assert name in {"whatsapp_incoming_messages", "whatsapp_incoming_processing_locks"}
         return self.collection
 
 

@@ -276,4 +276,37 @@ Manual local testing should use a dedicated non-production database and syntheti
 python -m pytest tests/test_whatsapp_identity_verification.py tests/test_student_identification.py tests/test_whatsapp_conversations.py
 ```
 
+## Automatic WhatsApp replies and durable outgoing delivery (Phase 3E.4)
+
+Incoming production messages are authenticated and stored by the webhook application. Only that signed, scope-validated storage path marks a record as an authenticated source; locally injected test records without that marker become synthetic and cannot establish live-send eligibility. The incoming worker serializes routed messages for a business-account/receiving-number/identity scope, identifies the sender, applies the internal registration state machine when appropriate, and creates at most one `whatsapp_outgoing_messages` outbox record per scoped incoming message. Conversation results are persisted with their message ID so a worker restart or duplicate webhook can recover the same reply without advancing registration twice. Opt-out commands update `whatsapp_recipient_preferences`; STOP suppresses later replies until START/UNSTOP.
+
+The outgoing worker is separate from both FastAPI applications and runs with:
+
+```powershell
+python -m app.workers.whatsapp_worker
+python -m app.workers.whatsapp_outgoing_worker
+```
+
+The outgoing worker atomically claims due outbox rows, checks account and receiving-number scope, recipient allowlist, opt-out state, verified identity when required, and the 24-hour customer-service window measured from the trusted incoming Meta timestamp. It then uses the existing HTTPX messaging service. A successful Meta response stores the message ID. Rate-limit rejections receive bounded backoff. Network timeout, an invalid success response, or an expired dispatch lease is marked `delivery_uncertain` and is never automatically retried, because Meta may already have accepted the request. The uniqueness key is business account + receiving number + source incoming message ID.
+
+Delivery statuses are signature-authenticated and stored in `whatsapp_delivery_status_events`, including events that arrive before the outgoing API response is recorded. Once a Meta message ID is correlated, status updates use their event timestamp and progression rank; older `sent` events cannot replace a newer `delivered` or `read` status. Unknown message IDs remain pending for later correlation.
+
+All sending controls are safe by default: `WHATSAPP_RUNTIME_ENVIRONMENT=test`, `WHATSAPP_AUTOMATIC_REPLIES_ENABLED=false`, `WHATSAPP_LIVE_OUTGOING_DELIVERY_ENABLED=false`, `WHATSAPP_OUTGOING_TEST_MODE=true`, `WHATSAPP_LIVE_DELIVERY_OPERATOR_CONFIRMED=false`, and `WHATSAPP_OUTGOING_RECIPIENT_ALLOWLIST` is empty. A live configuration is rejected unless runtime mode is explicitly `live`, test mode is off, both reply and live-delivery flags are on, the operator-confirmation flag is true, a nonempty `MONGODB_URI` is provided, `MONGODB_DB_NAME` exactly matches `WHATSAPP_LIVE_DATABASE_NAME`, WhatsApp account/API credentials are present, and the explicit recipient allowlist contains valid international numbers. Messages outside the 24-hour window are suppressed; this phase does not send templates for them. Keep outgoing sending disabled until the recipient, account, support, consent, and retention settings have been reviewed. No public send endpoint exists.
+
+Keep separate test and live credentials, environment files, and MongoDB databases. Configure test webhooks with test app secrets and use a test database. Configure a live environment only with its separately issued Meta credentials and explicitly named live database. Do not reuse a live Meta app secret or access token in local test environments, and do not point a test webhook or worker at the live database. The application rejects mixed test/live flags and a live database-name mismatch; operators must still ensure the URI credentials actually target the named environment.
+
+Messages received while `WHATSAPP_OUTGOING_TEST_MODE=true` are persisted with `synthetic_source=true` at ingestion. The outbox copies that immutable provenance, and duplicate webhook deliveries never update the existing incoming record or outgoing reply. Dispatch rejects synthetic outbox records and also loads the source incoming record again, requiring its authenticated marker, non-synthetic flag, matching account/receiver/normalized sender, and exact original timestamp. Changing configuration later cannot make an already stored synthetic record eligible. The allowlist is recipient-level operator authorization; `WHATSAPP_LIVE_DELIVERY_OPERATOR_CONFIRMED=true` is a separate explicit operator decision to enable live dispatch.
+
+HMAC-SHA256 proves that a request was signed with the configured app secret and was not altered after signing. Anyone possessing the real signing secret can create a locally signed request, so HMAC alone cannot distinguish Meta delivery from a locally constructed request. Test mode marks those incoming records synthetic, but a locally constructed valid signature received while the live environment is enabled is indistinguishable from Meta at the webhook. Protect live signing secrets, isolate test credentials/databases, and never run local synthetic webhook scripts with live credentials.
+
+Automatic replies cover a small generic welcome/help response, registration prompts already defined by the internal registration service, and opt-out controls. A profile phone match remains unverified and receives no private profile information. Verified-profile responses recheck the identity linkage at dispatch. No AI or study-management behavior is included. The workers use at-least-once processing; the durable outbox prevents duplicate work creation, but no exactly-once guarantee is claimed for external delivery. `delivery_uncertain` records require safe operator reconciliation before any manual resend. Delivery-status and opt-out records need defined retention and deletion procedures.
+
+Run the full synthetic test suite without live Meta requests:
+
+```powershell
+python -m pytest -q
+```
+
+For local manual testing, use a dedicated non-production MongoDB database and synthetic identity/message data. Leave live delivery disabled and inject mocked HTTPX transports in tests. Do not use a public student CRUD API, real recipients, real access tokens in scripts, or the real `.env` file for test changes. A direct live-send test is intentionally not part of Phase 3E.4.
+
 This remains an internal local tool, not a public endpoint. There is no OTP delivery or external authentication provider. Operator workstation access, MongoDB credentials, and the independent verification process are trusted security boundaries. The system records only a reference and cannot validate that the operator's external evidence was adequate. Revalidation is enforced during lookup but does not automatically notify operators. Identity records and references need a defined retention and audit policy. Verified identification still does not expose profile details in WhatsApp responses.
