@@ -59,10 +59,17 @@ class FakeIdentityRepository:
         self.lookups = []
         self.fail = False
 
-    async def find_verified_link(self, business_account_id, business_scoped_user_id):
+    async def find_active_verified_identity(
+        self,
+        *,
+        business_account_id,
+        receiving_phone_number_id,
+        identity_kind,
+        identity_key,
+    ):
         if self.fail:
             raise RuntimeError("synthetic identity database failure")
-        key = (business_account_id, business_scoped_user_id)
+        key = (business_account_id, receiving_phone_number_id, identity_kind, identity_key)
         self.lookups.append(key)
         return self.links.get(key)
 
@@ -135,8 +142,12 @@ async def test_business_scoped_ids_are_looked_up_with_business_account_scope():
     students = FakeStudentCollection([profile_a, profile_b])
     student_repo = StudentRepository(FakeStudentDatabase(students))
     identities = FakeIdentityRepository({
-        ("business-a", "same-scoped-id"): {"student_id": profile_a["_id"], "verified": True},
-        ("business-b", "same-scoped-id"): {"student_id": profile_b["_id"], "verified": True},
+        ("business-a", "phone-a", "business_scoped_user_id", "same-scoped-id"): {
+            "student_id": str(profile_a["_id"]), "verification_status": "verified", "is_active": True,
+        },
+        ("business-b", "phone-a", "business_scoped_user_id", "same-scoped-id"): {
+            "student_id": str(profile_b["_id"]), "verification_status": "verified", "is_active": True,
+        },
     })
     service = StudentIdentificationService(student_repo, identities)
 
@@ -149,7 +160,10 @@ async def test_business_scoped_ids_are_looked_up_with_business_account_scope():
     assert first.matched_student_id == str(profile_a["_id"])
     assert second.matched_student_id == str(profile_b["_id"])
     assert first.linkage_status == second.linkage_status == "verified"
-    assert identities.lookups == [("business-a", "same-scoped-id"), ("business-b", "same-scoped-id")]
+    assert identities.lookups == [
+        ("business-a", "phone-a", "business_scoped_user_id", "same-scoped-id"),
+        ("business-b", "phone-a", "business_scoped_user_id", "same-scoped-id"),
+    ]
 
 
 @pytest.mark.anyio
@@ -161,19 +175,27 @@ async def test_unlinked_business_scoped_id_is_unknown_and_not_auto_linked():
     result = await service.identify(stored_message(sender_phone_number=None, business_scoped_user_id="new-id"))
     assert result.status == "unknown_student"
     assert result.matched_student_id is None
-    assert identities.lookups == [("business-a", "new-id")]
+    assert identities.lookups == [("business-a", "phone-a", "business_scoped_user_id", "new-id")]
 
 
 @pytest.mark.anyio
-async def test_verified_link_repository_query_is_scoped_by_business_and_user_id():
+async def test_verified_link_repository_query_requires_full_scope_and_active_status():
     collection = FakeIdentityCollection()
     repository = WhatsAppStudentIdentityRepository(FakeIdentityDatabase(collection))
-    await repository.find_verified_link("business-a", "scoped-a")
-    assert collection.query == {
-        "business_account_id": "business-a",
-        "business_scoped_user_id": "scoped-a",
-        "verified": True,
-    }
+    await repository.find_active_verified_identity(
+        business_account_id="business-a",
+        receiving_phone_number_id="phone-a",
+        identity_kind="business_scoped_user_id",
+        identity_key="scoped-a",
+    )
+    assert collection.query["business_account_id"] == "business-a"
+    assert collection.query["receiving_phone_number_id"] == "phone-a"
+    assert collection.query["identity_kind"] == "business_scoped_user_id"
+    assert collection.query["identity_key"] == "scoped-a"
+    assert collection.query["verification_status"] == "verified"
+    assert collection.query["is_active"] is True
+    assert "verified_at" in collection.query
+    assert "$or" in collection.query
 
 
 @pytest.mark.anyio
@@ -192,7 +214,11 @@ async def test_phone_and_verified_scoped_link_to_different_students_is_conflict(
     other_profile = student("+15550000002")
     student_repo = StudentRepository(FakeStudentDatabase(FakeStudentCollection([phone_profile, other_profile])))
     identities = FakeIdentityRepository({
-        ("business-a", "scoped-a"): {"student_id": other_profile["_id"], "verified": True},
+        ("business-a", "phone-a", "business_scoped_user_id", "scoped-a"): {
+            "student_id": str(other_profile["_id"]),
+            "verification_status": "verified",
+            "is_active": True,
+        },
     })
     result = await StudentIdentificationService(student_repo, identities).identify(
         stored_message(business_scoped_user_id="scoped-a")

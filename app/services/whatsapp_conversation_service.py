@@ -127,9 +127,7 @@ class ConversationStateService:
                 return prior, False
         existing = await self.repository.get_active(identity, now=now)
         if existing is not None:
-            if existing.linked_student_id != identity.linked_student_id:
-                raise ConflictingConversationIdentity("verified student linkage changed during an active conversation")
-            return existing, False
+            return await self._reconcile_linkage(existing, identity, now), False
 
         seen_ids = [initial_message_id] if initial_message_id else []
         conversation = WhatsAppConversation(
@@ -160,8 +158,44 @@ class ConversationStateService:
         identity = self.identity_for_message(message, identification)
         prior = await self.repository.find_by_identity_and_message(identity, message_id)
         if prior is not None:
+            if prior.is_active:
+                return await self._reconcile_linkage(prior, identity, now or datetime.now(timezone.utc))
             return prior
-        return await self.repository.get_active(identity, now=now)
+        existing = await self.repository.get_active(identity, now=now)
+        if existing is not None:
+            return await self._reconcile_linkage(existing, identity, now or datetime.now(timezone.utc))
+        return None
+
+    async def _reconcile_linkage(
+        self,
+        existing: WhatsAppConversation,
+        identity: ConversationIdentity,
+        now: datetime,
+    ) -> WhatsAppConversation:
+        if existing.linked_student_id == identity.linked_student_id:
+            if existing.linked_student_id and identity.identity_linkage_status != "verified":
+                raise ConflictingConversationIdentity("the current identity verification is no longer valid")
+            return existing
+        if (
+            existing.linked_student_id is None
+            and identity.linked_student_id is not None
+            and identity.identity_linkage_status == "verified"
+        ):
+            upgraded = await self.repository.attach_verified_student(
+                existing,
+                student_id=identity.linked_student_id,
+                now=now,
+            )
+            if upgraded is not None:
+                return upgraded
+            refreshed = await self.repository.get_by_id(existing.conversation_id)
+            if (
+                refreshed is not None
+                and refreshed.identity_linkage_status == "verified"
+                and refreshed.linked_student_id == identity.linked_student_id
+            ):
+                return refreshed
+        raise ConflictingConversationIdentity("verified student linkage changed during an active conversation")
 
     async def claim_registration_finalization(
         self,

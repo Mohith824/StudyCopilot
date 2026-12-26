@@ -49,8 +49,23 @@ class StudentIdentificationService:
         verified_student = None
         scoped_id = message.business_scoped_user_id
         business_id = message.business_account_id
-        if scoped_id and business_id and self.identity_repository is not None:
-            link = await self.identity_repository.find_verified_link(business_id, scoped_id)
+        receiver_id = message.receiving_phone_number_id
+        identity_kind = "business_scoped_user_id" if scoped_id else "phone_number"
+        identity_key = scoped_id or (
+            normalize_phone(message.sender_phone_number) if message.sender_phone_number else None
+        )
+        if (
+            identity_key
+            and business_id
+            and receiver_id
+            and self.identity_repository is not None
+        ):
+            link = await self.identity_repository.find_active_verified_identity(
+                business_account_id=business_id,
+                receiving_phone_number_id=receiver_id,
+                identity_kind=identity_kind,
+                identity_key=identity_key,
+            )
             if link is not None:
                 linked_id = link.get("student_id")
                 try:
@@ -59,6 +74,8 @@ class StudentIdentificationService:
                     return StudentIdentificationResult(status="identity_conflict_or_ambiguity")
                 verified_student = await self.student_repository.get_student_by_id(object_id)
                 if verified_student is None:
+                    return StudentIdentificationResult(status="identity_conflict_or_ambiguity")
+                if link.get("verification_status") != "verified" or not link.get("is_active", False):
                     return StudentIdentificationResult(status="identity_conflict_or_ambiguity")
 
         if phone_match is not None and verified_student is not None:

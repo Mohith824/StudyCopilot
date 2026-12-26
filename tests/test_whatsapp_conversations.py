@@ -45,6 +45,10 @@ class MemoryConversationCollection:
     @staticmethod
     def matches(document, query):
         for key, expected in query.items():
+            if key == "$or":
+                if not any(MemoryConversationCollection.matches(document, clause) for clause in expected):
+                    return False
+                continue
             actual = document.get(key, _MISSING)
             if isinstance(expected, dict):
                 for operator, value in expected.items():

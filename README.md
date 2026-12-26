@@ -251,3 +251,29 @@ python -m pytest tests/test_student_registration.py tests/test_whatsapp_conversa
 ```
 
 The tests use synthetic Mongo-like collections and synthetic identities; they do not connect to MongoDB or Meta. For a manual local check, use the same pattern with a dedicated non-production database: construct the internal registration service, supply synthetic `StoredWhatsAppIncomingMessage` objects and an `unknown_student` identification result, then submit `REGISTER`, each requested answer, and finally `CONFIRM`. Inspect the conversation state and student count between steps. Do not run this against real student data or connect it to automated replies in this phase.
+
+## Verified WhatsApp identity linkage (Phase 3E.3)
+
+Student identification and identity verification are separate. A normalized phone match can report `existing_student_profile_match` with `linkage_status=unverified`; it does not prove ownership. Only an active, operator-approved linkage in `whatsapp_student_identity_links` can produce a verified identification result. Revoked or past-due phone linkages never grant verified status.
+
+Each linkage records a linkage ID, student ID, business account ID, receiving phone number ID, identity kind and key, optional scoped WhatsApp user ID and normalized sender phone, verification status and method, a non-sensitive verification reference, UTC lifecycle timestamps, revalidation time, and active status. A compound unique active index scopes identity by `(business_account_id, receiving_phone_number_id, identity_kind, identity_key)`. Phone and business-scoped IDs use different kinds. Old records without the complete receiver and identity-kind scope are not trusted. Startup replaces the prior under-scoped unique index with the scoped index.
+
+The local operator workflow is:
+
+```powershell
+python -m scripts.verify_whatsapp_identity
+```
+
+The script requires the configured `MONGODB_URI`, `WHATSAPP_BUSINESS_ACCOUNT_ID`, and `WHATSAPP_PHONE_NUMBER_ID`. For linking, enter the receiving phone ID, a stored message ID, the selected student ID, and a non-sensitive internal case reference. The tool loads that message from the authenticated webhook storage, validates its account scope and sender identity, checks that its normalized phone agrees with the selected student profile when a phone is available, and displays a summary without private profile fields. The operator must independently establish profile ownership through a trusted process and type `APPROVE`. Matching phone numbers, profile details, WhatsApp possession, and completing registration are not proof. The tool does not store the independent evidence itself. Use only a case or ticket reference; never enter identity documents, passwords, or personal evidence.
+
+Revocation is a separate action. The operator enters a linkage ID, reviews its minimal scope summary, and types `REVOKE`. Revocation atomically changes the status and deactivates the link; repeated revocation is safe. A new approval cannot overwrite an active conflicting link. Phone-only links are automatically due for revalidation after 180 days. Business-scoped ID links do not have a time expiration in this phase; revoke them when the trusted operator process or account relationship requires it.
+
+Identification chooses one identity kind for verification. If a business-scoped ID is present, lookup uses that ID with the business and receiving-phone scope; it does not fall back to a verified phone linkage. A phone profile match may still be reported as unverified. If a verified linkage and a phone profile match identify different students, identification returns an ambiguity result with no student access. Conversation identity kinds remain separate. An active unverified conversation can be atomically upgraded for the same scoped identity after fresh verification; a revoked or stale cached linkage causes a conflict and does not authorize access.
+
+Manual local testing should use a dedicated non-production database and synthetic profiles/messages. Run the interactive script only when an authorized operator is available to make the independent ownership decision. Automated tests use test doubles and make no MongoDB Atlas or Meta calls:
+
+```powershell
+python -m pytest tests/test_whatsapp_identity_verification.py tests/test_student_identification.py tests/test_whatsapp_conversations.py
+```
+
+This remains an internal local tool, not a public endpoint. There is no OTP delivery or external authentication provider. Operator workstation access, MongoDB credentials, and the independent verification process are trusted security boundaries. The system records only a reference and cannot validate that the operator's external evidence was adequate. Revalidation is enforced during lookup but does not automatically notify operators. Identity records and references need a defined retention and audit policy. Verified identification still does not expose profile details in WhatsApp responses.

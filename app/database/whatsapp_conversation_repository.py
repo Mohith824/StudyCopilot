@@ -138,6 +138,45 @@ class WhatsAppConversationRepository:
         document = await self.collection.find_one({"conversation_id": conversation_id})
         return WhatsAppConversation.model_validate(document) if document else None
 
+    async def attach_verified_student(
+        self,
+        conversation: WhatsAppConversation,
+        *,
+        student_id: str,
+        now: datetime | None = None,
+    ) -> WhatsAppConversation | None:
+        """Atomically upgrade only the same active identity's unverified conversation."""
+        now = now or datetime.now(timezone.utc)
+        document = await self.collection.find_one_and_update(
+            {
+                "conversation_id": conversation.conversation_id,
+                **{
+                    key: getattr(conversation, key)
+                    for key in (
+                        "business_account_id",
+                        "receiving_phone_number_id",
+                        "identity_kind",
+                        "identity_key",
+                    )
+                },
+                "is_active": True,
+                "state_version": conversation.state_version,
+                "linked_student_id": None,
+                "identity_linkage_status": "unverified",
+                "expires_at": {"$gt": now},
+            },
+            {
+                "$set": {
+                    "linked_student_id": student_id,
+                    "identity_linkage_status": "verified",
+                    "updated_at": now,
+                },
+                "$inc": {"state_version": 1},
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+        return WhatsAppConversation.model_validate(document) if document else None
+
     async def update_state(
         self,
         conversation_id: str,

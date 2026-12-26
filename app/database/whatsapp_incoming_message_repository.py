@@ -51,6 +51,19 @@ class WhatsAppIncomingMessageRepository:
                 raise
             return False
 
+    async def get_by_message_id(
+        self,
+        receiving_phone_number_id: str,
+        whatsapp_message_id: str,
+    ) -> StoredWhatsAppIncomingMessage | None:
+        document = await self.collection.find_one(
+            {
+                "receiving_phone_number_id": receiving_phone_number_id,
+                "whatsapp_message_id": whatsapp_message_id,
+            }
+        )
+        return StoredWhatsAppIncomingMessage.model_validate(document) if document else None
+
     async def claim_next(
         self,
         worker_id: str,
