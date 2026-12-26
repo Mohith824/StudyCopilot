@@ -33,6 +33,8 @@ class TemporaryRegistrationData(BaseModel):
     semester: int | None = Field(default=None, ge=1, le=12)
     subjects: list[str] = Field(default_factory=list, max_length=30)
     study_preferences: dict[str, str] = Field(default_factory=dict)
+    study_preferences_step: Literal["study_start", "study_end", "language", "timezone"] = "study_start"
+    defaults_used: list[str] = Field(default_factory=list, max_length=4)
 
 
 class ConversationIdentity(BaseModel):
@@ -92,6 +94,9 @@ class WhatsAppConversation(BaseModel):
     last_processed_message_id: str | None = None
     processed_message_ids: list[str] = Field(default_factory=list)
     is_active: bool = True
+    finalization_status: Literal["not_started", "in_progress", "completed"] = "not_started"
+    finalization_operation_id: str | None = None
+    finalization_message_id: str | None = None
 
     @field_validator("sender_phone_number")
     @classmethod

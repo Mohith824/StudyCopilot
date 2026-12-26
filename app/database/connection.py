@@ -13,6 +13,7 @@ from app.config import settings
 from app.database.whatsapp_student_identity_repository import WhatsAppStudentIdentityRepository
 from app.database.whatsapp_incoming_message_repository import WhatsAppIncomingMessageRepository
 from app.database.whatsapp_conversation_repository import WhatsAppConversationRepository
+from app.database.student_repository import StudentRepository
 
 
 def get_database(request: Request) -> Any:
@@ -44,7 +45,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             app.state.database = client[settings.mongodb_db_name]
             await client.admin.command("ping")
             if getattr(app.state, "initialize_student_indexes", True):
-                await app.state.database["students"].create_index("phone_number", unique=True)
+                await StudentRepository(app.state.database).ensure_indexes()
             await WhatsAppIncomingMessageRepository(app.state.database).ensure_indexes()
             await WhatsAppStudentIdentityRepository(app.state.database).ensure_indexes()
             await WhatsAppConversationRepository(app.state.database).ensure_indexes()

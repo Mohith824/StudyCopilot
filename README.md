@@ -231,3 +231,23 @@ python -m pytest tests/test_whatsapp_conversations.py
 ```
 
 For a manual repository check, use a dedicated test database and a temporary local Python script that constructs a `StoredWhatsAppIncomingMessage` with synthetic business, receiving-phone, and sender identifiers, calls `ConversationStateService.get_or_create_for_message`, then calls `advance` with a new synthetic message ID. Inspect the resulting document in `whatsapp_conversations` and verify that `state_version` increments and `expires_at` is UTC-aware. The conversation service is not exposed through HTTP, and the existing worker does not invoke it yet.
+
+## Internal conversational registration engine (Phase 3E.2)
+
+`StudentRegistrationService` is a deterministic internal engine. It is not registered as an API route and the incoming-message worker does not call it. It returns structured results, including suggested reply text, to a future orchestration phase; it does not send replies. There is no LLM involved.
+
+The interaction requires the sender to type `REGISTER` before any registration information is collected. The engine then validates name, department, semester (1–12), a comma-separated subject list, study start and end times, preferred language, and an IANA timezone. `DEFAULT` selects the documented values of 08:00, 20:00, `en`, and `Asia/Kolkata`; the final summary lists each default used. Invalid input leaves the current state and stored answers unchanged. `HELP` explains the process; `RESTART` clears temporary answers; `CANCEL` ends the active conversation and clears them. Commands are case-insensitive.
+
+Answers remain in the conversation's temporary registration data in `whatsapp_conversations`. A profile is built with the existing `StudentCreate` validation and written only after the sender explicitly replies `CONFIRM` to the complete summary. Temporary data is cleared when the conversation completes. Registration requires a valid sender phone number from the incoming message because a business-scoped user ID is not a phone number. A phone-number profile match is not proof of ownership: the engine blocks registration for a matching profile and does not disclose its details. Missing, conflicting, or ambiguous identity inputs are also blocked.
+
+Confirmation is protected by an atomic conversation finalization marker and a stable registration operation ID with a unique student index. If the profile insert succeeds but the process loses the result before updating the conversation, a repeated confirmation finds the operation marker and completes the conversation without inserting a second profile. Duplicate message IDs cannot advance state again. These protections reduce duplicate writes; they do not create a distributed transaction across MongoDB collections.
+
+This phase deliberately does not activate registration from the webhook worker, publish reply text, create a public registration endpoint, or provide an account ownership verification flow. Existing unauthenticated student CRUD routes remain unsuitable for public exposure. Conversation data contains personal information and must be covered by access controls, a defined retention period, and deletion procedures for primary data and backups. Expiration marks conversations inactive but does not delete their documents.
+
+Run registration and conversation tests with:
+
+```powershell
+python -m pytest tests/test_student_registration.py tests/test_whatsapp_conversations.py
+```
+
+The tests use synthetic Mongo-like collections and synthetic identities; they do not connect to MongoDB or Meta. For a manual local check, use the same pattern with a dedicated non-production database: construct the internal registration service, supply synthetic `StoredWhatsAppIncomingMessage` objects and an `unknown_student` identification result, then submit `REGISTER`, each requested answer, and finally `CONFIRM`. Inspect the conversation state and student count between steps. Do not run this against real student data or connect it to automated replies in this phase.

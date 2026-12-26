@@ -47,7 +47,11 @@ class WhatsAppConversationRepository:
     async def expire_due_conversations(self, *, now: datetime | None = None) -> int:
         now = now or datetime.now(timezone.utc)
         result = await self.collection.update_many(
-            {"is_active": True, "expires_at": {"$lte": now}},
+            {
+                "is_active": True,
+                "expires_at": {"$lte": now},
+                "finalization_status": {"$ne": "in_progress"},
+            },
             {
                 "$set": {
                     "is_active": False,
@@ -80,7 +84,26 @@ class WhatsAppConversationRepository:
             {
                 **self._identity_query(identity),
                 "is_active": True,
-                "expires_at": {"$gt": now},
+                "$or": [
+                    {"expires_at": {"$gt": now}},
+                    {"finalization_status": "in_progress"},
+                ],
+            }
+        )
+        return WhatsAppConversation.model_validate(document) if document else None
+
+    async def find_by_identity_and_message(
+        self,
+        identity: ConversationIdentity,
+        message_id: str,
+    ) -> WhatsAppConversation | None:
+        document = await self.collection.find_one(
+            {
+                **self._identity_query(identity),
+                "$or": [
+                    {"processed_message_ids": message_id},
+                    {"last_processed_message_id": message_id},
+                ],
             }
         )
         return WhatsAppConversation.model_validate(document) if document else None
@@ -195,6 +218,103 @@ class WhatsAppConversationRepository:
             temporary_registration_data=TemporaryRegistrationData(),
             now=now,
         )
+
+    async def claim_registration_finalization(
+        self,
+        conversation_id: str,
+        *,
+        expected_version: int,
+        message_id: str,
+        operation_id: str,
+        expiration_seconds: int,
+        now: datetime | None = None,
+    ) -> WhatsAppConversation | None:
+        now = now or datetime.now(timezone.utc)
+        document = await self.collection.find_one_and_update(
+            {
+                "conversation_id": conversation_id,
+                "current_state": ConversationState.AWAITING_CONFIRMATION.value,
+                "finalization_status": {"$ne": "in_progress"},
+                "is_active": True,
+                "expires_at": {"$gt": now},
+                "state_version": expected_version,
+                "processed_message_ids": {"$ne": message_id},
+            },
+            {
+                "$set": {
+                    "finalization_status": "in_progress",
+                    "finalization_operation_id": operation_id,
+                    "finalization_message_id": message_id,
+                    "last_processed_message_id": message_id,
+                    "updated_at": now,
+                    "expires_at": now + timedelta(seconds=expiration_seconds),
+                },
+                "$inc": {"state_version": 1},
+                "$addToSet": {"processed_message_ids": message_id},
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+        return WhatsAppConversation.model_validate(document) if document else None
+
+    async def finish_registration(
+        self,
+        conversation_id: str,
+        *,
+        expected_version: int,
+        message_id: str,
+        operation_id: str,
+        now: datetime | None = None,
+    ) -> WhatsAppConversation | None:
+        now = now or datetime.now(timezone.utc)
+        document = await self.collection.find_one_and_update(
+            {
+                "conversation_id": conversation_id,
+                "current_state": ConversationState.AWAITING_CONFIRMATION.value,
+                "finalization_status": "in_progress",
+                "finalization_operation_id": operation_id,
+                "finalization_message_id": message_id,
+                "state_version": expected_version,
+                "is_active": True,
+            },
+            {
+                "$set": {
+                    "current_state": ConversationState.COMPLETED.value,
+                    "is_active": False,
+                    "finalization_status": "completed",
+                    "temporary_registration_data": TemporaryRegistrationData().model_dump(mode="python"),
+                    "updated_at": now,
+                },
+                "$inc": {"state_version": 1},
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+        return WhatsAppConversation.model_validate(document) if document else None
+
+    async def abort_registration_finalization(
+        self,
+        conversation_id: str,
+        *,
+        expected_version: int,
+        operation_id: str,
+        now: datetime | None = None,
+    ) -> bool:
+        now = now or datetime.now(timezone.utc)
+        result = await self.collection.update_one(
+            {
+                "conversation_id": conversation_id,
+                "current_state": ConversationState.AWAITING_CONFIRMATION.value,
+                "finalization_status": "in_progress",
+                "finalization_operation_id": operation_id,
+                "state_version": expected_version,
+                "is_active": True,
+            },
+            {
+                "$set": {"finalization_status": "not_started", "updated_at": now},
+                "$unset": {"finalization_operation_id": "", "finalization_message_id": ""},
+                "$inc": {"state_version": 1},
+            },
+        )
+        return result.modified_count == 1
 
     async def _conditional_update(
         self,

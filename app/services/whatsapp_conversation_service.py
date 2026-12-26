@@ -55,6 +55,7 @@ class ConversationStateService:
             ConversationState.CANCELLED,
         },
         ConversationState.AWAITING_STUDY_PREFERENCES: {
+            ConversationState.AWAITING_STUDY_PREFERENCES,
             ConversationState.AWAITING_CONFIRMATION,
             ConversationState.CANCELLED,
         },
@@ -120,6 +121,10 @@ class ConversationStateService:
     ) -> tuple[WhatsAppConversation, bool]:
         now = now or datetime.now(timezone.utc)
         identity = self.identity_for_message(message, identification)
+        if initial_message_id:
+            prior = await self.repository.find_by_identity_and_message(identity, initial_message_id)
+            if prior is not None:
+                return prior, False
         existing = await self.repository.get_active(identity, now=now)
         if existing is not None:
             if existing.linked_student_id != identity.linked_student_id:
@@ -143,6 +148,94 @@ class ConversationStateService:
             processed_message_ids=seen_ids,
         )
         return await self.repository.create_or_get_active(conversation, now=now)
+
+    async def find_for_message(
+        self,
+        message: StoredWhatsAppIncomingMessage,
+        *,
+        message_id: str,
+        identification: StudentIdentificationResult | None = None,
+        now: datetime | None = None,
+    ) -> WhatsAppConversation | None:
+        identity = self.identity_for_message(message, identification)
+        prior = await self.repository.find_by_identity_and_message(identity, message_id)
+        if prior is not None:
+            return prior
+        return await self.repository.get_active(identity, now=now)
+
+    async def claim_registration_finalization(
+        self,
+        conversation: WhatsAppConversation,
+        *,
+        message_id: str,
+        operation_id: str,
+        now: datetime | None = None,
+    ) -> WhatsAppConversation:
+        now = now or datetime.now(timezone.utc)
+        if conversation.finalization_status == "in_progress":
+            if conversation.finalization_message_id == message_id:
+                return conversation
+            raise ConcurrentConversationUpdate("another confirmation is already being finalized")
+        if conversation.current_state != ConversationState.AWAITING_CONFIRMATION:
+            raise InvalidConversationTransition("registration is not awaiting confirmation")
+        if message_id in conversation.processed_message_ids:
+            raise DuplicateConversationMessage("message was already applied to this conversation")
+        claimed = await self.repository.claim_registration_finalization(
+            conversation.conversation_id,
+            expected_version=conversation.state_version,
+            message_id=message_id,
+            operation_id=operation_id,
+            expiration_seconds=self.expiration_seconds,
+            now=now,
+        )
+        if claimed is not None:
+            return claimed
+        current = await self.repository.get_by_id(conversation.conversation_id)
+        if current is not None and current.finalization_status == "in_progress":
+            if current.finalization_message_id == message_id:
+                return current
+            raise ConcurrentConversationUpdate("another confirmation is already being finalized")
+        if current is not None and message_id in current.processed_message_ids:
+            raise DuplicateConversationMessage("message was already applied to this conversation")
+        if current is None or not current.is_active or current.expires_at <= now:
+            raise ConversationExpired("conversation is no longer active")
+        raise ConcurrentConversationUpdate("conversation changed while confirming registration")
+
+    async def finish_registration_finalization(
+        self,
+        conversation: WhatsAppConversation,
+        *,
+        message_id: str,
+        operation_id: str,
+        now: datetime | None = None,
+    ) -> WhatsAppConversation:
+        finished = await self.repository.finish_registration(
+            conversation.conversation_id,
+            expected_version=conversation.state_version,
+            message_id=message_id,
+            operation_id=operation_id,
+            now=now,
+        )
+        if finished is not None:
+            return finished
+        current = await self.repository.get_by_id(conversation.conversation_id)
+        if current is not None and current.current_state == ConversationState.COMPLETED:
+            return current
+        raise ConcurrentConversationUpdate("registration finalization could not be completed")
+
+    async def abort_registration_finalization(
+        self,
+        conversation: WhatsAppConversation,
+        *,
+        operation_id: str,
+        now: datetime | None = None,
+    ) -> bool:
+        return await self.repository.abort_registration_finalization(
+            conversation.conversation_id,
+            expected_version=conversation.state_version,
+            operation_id=operation_id,
+            now=now,
+        )
 
     async def advance(
         self,
