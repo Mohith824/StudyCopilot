@@ -6,13 +6,29 @@ import json
 
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
+import pytest
 
+from app.api.whatsapp_webhook import get_incoming_message_repository
 from app.config import settings
 from app.webhook_main import app
 
 client = TestClient(app)
 VERIFY_TOKEN = "webhook-app-test-token"
 APP_SECRET = "webhook-app-test-secret"
+
+
+class MemoryInboxRepository:
+    async def insert_if_new(self, message):
+        return True
+
+
+@pytest.fixture(autouse=True)
+def inject_in_memory_inbox(monkeypatch):
+    monkeypatch.setattr(settings, "whatsapp_business_account_id", "test-business-id")
+    monkeypatch.setattr(settings, "whatsapp_phone_number_id", "test-phone-id")
+    app.dependency_overrides[get_incoming_message_repository] = lambda: MemoryInboxRepository()
+    yield
+    app.dependency_overrides.pop(get_incoming_message_repository, None)
 
 
 def configure(monkeypatch):
@@ -45,7 +61,10 @@ def test_isolated_app_accepts_signed_incoming_message(monkeypatch):
     }, separators=(",", ":")).encode()
     response = client.post("/api/webhooks/whatsapp", content=body, headers={"X-Hub-Signature-256": signed(body)})
     assert response.status_code == 200
-    assert response.json() == {"status": "accepted", "messages_received": 1, "statuses_received": 0}
+    assert response.json() == {
+        "status": "accepted", "messages_received": 1, "messages_stored": 0,
+        "duplicates": 0, "synthetic_messages_ignored": 1, "statuses_received": 0,
+    }
 
 
 def test_isolated_app_rejects_invalid_signature(monkeypatch):

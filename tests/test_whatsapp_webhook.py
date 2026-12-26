@@ -6,14 +6,30 @@ import json
 
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
+import pytest
 
 from app.config import settings
+from app.api.whatsapp_webhook import get_incoming_message_repository
 from app.main import app
 from app.services.whatsapp_webhook_service import parse_webhook_payload
 
 client = TestClient(app)
 TEST_VERIFY_TOKEN = "synthetic-verify-token"
 TEST_APP_SECRET = "synthetic-app-secret"
+
+
+class MemoryInboxRepository:
+    async def insert_if_new(self, message):
+        return True
+
+
+@pytest.fixture(autouse=True)
+def inject_in_memory_inbox(monkeypatch):
+    monkeypatch.setattr(settings, "whatsapp_business_account_id", "test-business-id")
+    monkeypatch.setattr(settings, "whatsapp_phone_number_id", "test-phone-id")
+    app.dependency_overrides[get_incoming_message_repository] = lambda: MemoryInboxRepository()
+    yield
+    app.dependency_overrides.pop(get_incoming_message_repository, None)
 
 
 def configure_webhook(monkeypatch, *, verify_token=TEST_VERIFY_TOKEN, app_secret=TEST_APP_SECRET):
@@ -77,7 +93,10 @@ def test_valid_webhook_signature_is_accepted(monkeypatch):
     body = json.dumps(payload(), separators=(",", ":")).encode()
     response = client.post("/api/webhooks/whatsapp", content=body, headers={"X-Hub-Signature-256": signature(body)})
     assert response.status_code == 200
-    assert response.json() == {"status": "accepted", "messages_received": 0, "statuses_received": 0}
+    assert response.json() == {
+        "status": "accepted", "messages_received": 0, "messages_stored": 0,
+        "duplicates": 0, "synthetic_messages_ignored": 0, "statuses_received": 0,
+    }
 
 
 def test_webhook_rejects_invalid_signature(monkeypatch):
@@ -123,6 +142,7 @@ def test_incoming_text_message_is_parsed(monkeypatch):
     response = client.post("/api/webhooks/whatsapp", content=body, headers={"X-Hub-Signature-256": signature(body)})
     assert response.status_code == 200
     assert response.json()["messages_received"] == 1
+    assert response.json()["synthetic_messages_ignored"] == 1
     messages, statuses = parse_webhook_payload(body)
     assert statuses == []
     assert messages[0].message_id == "wamid-1"

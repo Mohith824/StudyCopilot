@@ -13,7 +13,7 @@ Study planning, task management, reminders, and conversational assistance.
 FastAPI, Gemini, LangGraph, MongoDB, WhatsApp Cloud API, Trello, and a persistent scheduling mechanism.
 
 ## Current development status
-Phase 3B.1: optional asynchronous MongoDB connection, local student profile CRUD API, and an isolated WhatsApp webhook application. Student endpoints are for local development and must not be publicly exposed before authentication and authorization are implemented.
+Phase 3D.1: optional asynchronous MongoDB connection, local student profile CRUD API, an isolated WhatsApp webhook application, and durable idempotent storage for authenticated incoming messages. Student endpoints are for local development and must not be publicly exposed before authentication and authorization are implemented.
 
 StudyPilot is an academic project exploring how an AI assistant can help students organize their productivity. WhatsApp platform eligibility and message template restrictions are deployment considerations; approval must not be assumed.
 
@@ -46,7 +46,7 @@ The main backend runs on port 8000 and includes the root, health, student, and W
 python -m uvicorn app.webhook_main:app --reload --port 8001
 ```
 
-The webhook-only application exposes only `GET` and `POST /api/webhooks/whatsapp`, disables Swagger, ReDoc, and OpenAPI, and does not initialize MongoDB. Its local webhook URL is `http://127.0.0.1:8001/api/webhooks/whatsapp`. The main app's database lifecycle remains in place on port 8000.
+The webhook-only application exposes only `GET` and `POST /api/webhooks/whatsapp`, disables Swagger, ReDoc, and OpenAPI, and initializes MongoDB without registering student routes or creating the student index. Its local webhook URL is `http://127.0.0.1:8001/api/webhooks/whatsapp`.
 
 The root endpoint is `http://127.0.0.1:8000/`, the health endpoint is `http://127.0.0.1:8000/health`, and interactive Swagger documentation is at `http://127.0.0.1:8000/docs` (OpenAPI JSON: `/openapi.json`). Stop the server with `Ctrl+C`.
 
@@ -79,11 +79,27 @@ Set all six values for `settings.whatsapp_configuration_ready()` to return `True
 
 Meta webhook verification uses `GET /api/webhooks/whatsapp` with `hub.mode=subscribe`, `hub.verify_token`, and `hub.challenge`. The route compares the supplied token with `WHATSAPP_VERIFY_TOKEN` using a constant-time comparison and returns the challenge as plain text only on success. Missing parameters return 400, a mismatch returns 403, and missing verification configuration returns 503.
 
-Incoming events use `POST /api/webhooks/whatsapp`. The server reads at most 1 MiB of raw request bytes, computes HMAC-SHA256 using `WHATSAPP_APP_SECRET`, and compares it with the `X-Hub-Signature-256` header before parsing JSON. Missing or incorrect signatures return 401; malformed signed JSON returns 400; absent signature configuration returns 503; oversized bodies return 413. The parser supports multiple entries, changes, messages, and statuses. It extracts message identifiers, optional sender and business-scoped IDs, type, text for text messages, timestamp, and receiving phone number ID. Status events are counted separately, and unsupported message types are accepted without text content. Responses contain counts only, never message content.
+Incoming events use `POST /api/webhooks/whatsapp`. The server reads at most 1 MiB of raw request bytes, computes HMAC-SHA256 using `WHATSAPP_APP_SECRET`, and compares it with the `X-Hub-Signature-256` header before parsing JSON. Missing or incorrect signatures return 401; malformed signed JSON returns 400; absent signature configuration returns 503; oversized bodies return 413. The parser supports multiple entries, changes, messages, and statuses. It extracts message identifiers, optional sender and business-scoped IDs, type, text for text messages, timestamp, receiving phone number ID, and business account ID. Delivery statuses remain separate and are not stored as incoming messages.
 
 For local testing, run `python -m pytest tests/test_whatsapp_webhook.py tests/test_webhook_app.py`. The tests use synthetic secrets and payloads and make no Meta requests. To exercise verification manually against a local server, set a test-only `WHATSAPP_VERIFY_TOKEN` in `.env`, start the webhook-only application, then request `http://127.0.0.1:8001/api/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token=YOUR_TEST_TOKEN&hub.challenge=local-check`. Do not use real credentials in shell history or screenshots. POST tests should calculate the signature over the exact bytes sent; the automated tests demonstrate this without external services.
 
-Webhook authentication does not provide durable processing. The webhook-only app parses and acknowledges events only; it does not enqueue, persist, deduplicate, or act on them. Duplicate-event handling and durable message processing are required before enabling automated replies or registration actions. No access token is used by these inbound routes. Keep the student CRUD endpoints local; this webhook work does not add authentication or authorization to them. Do not expose the server through a public tunnel during this phase.
+The webhook-only app validates each production message against `WHATSAPP_BUSINESS_ACCOUNT_ID` and `WHATSAPP_PHONE_NUMBER_ID`. Scoped mismatches are rejected. Unscoped dashboard sample events are acknowledged and counted as synthetic, but are never stored as genuine messages. For production messages, the webhook returns success only after each message is inserted or identified as an existing record. Storage failures return HTTP 503 so Meta can retry. Keep the student CRUD endpoints local; webhook isolation does not add authentication or authorization to them. Do not expose the server through a public tunnel during this phase.
+
+## Incoming message storage (Phase 3D.1)
+
+Authenticated production messages are stored in MongoDB's `whatsapp_incoming_messages` collection through an asynchronous repository. Each record contains the WhatsApp message ID, optional sender phone number and business-scoped user ID, receiving phone number ID, message type, text only for text messages, original message time, UTC-aware received time, and a processing status initially set to `received`. The compound unique index on `(receiving_phone_number_id, whatsapp_message_id)` makes the atomic insert safe under concurrent deliveries. A duplicate insert is treated as already stored and never updates the existing document, so processing state is preserved on redelivery.
+
+The webhook app uses the shared MongoDB lifecycle and initializes the message index without registering student routes or creating the student index. The normal backend also initializes both collections' indexes. If MongoDB is not configured or storage fails, incoming production message requests receive a retryable 503; this can lead to redelivery, which the unique index handles.
+
+Only selected message fields are stored; the raw webhook body and delivery status payloads are not. Message text and sender identifiers are still personal data. Before production use, define a retention period, implement and verify scheduled deletion from the collection and applicable backups, restrict database access, and document the lawful purpose for retaining each field. This phase does not add a retention job or deletion API.
+
+Run storage and webhook tests with synthetic data:
+
+```powershell
+python -m pytest tests/test_whatsapp_storage.py tests/test_whatsapp_webhook.py tests/test_webhook_app.py
+```
+
+The tests use an in-memory repository and do not modify Atlas or student records. For manual verification, configure the account ID, receiving phone number ID, app secret, and MongoDB URI in your private `.env`, start `python -m uvicorn app.webhook_main:app --port 8001`, then send a real test message to the configured WhatsApp number. Confirm the webhook response is successful and inspect only the synthetic test record in the dedicated database. Do not use real student data for this check. Dashboard sample events without account and phone scope are ignored as synthetic and will not create a record.
 
 ## Outgoing WhatsApp messaging service (Phase 3C)
 

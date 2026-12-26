@@ -1,6 +1,9 @@
 """Validated WhatsApp Cloud API webhook payload models."""
 
-from pydantic import BaseModel, ConfigDict, Field
+from datetime import datetime, timezone
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class WhatsAppModel(BaseModel):
@@ -61,12 +64,36 @@ class WhatsAppWebhookPayload(WhatsAppModel):
 
 class IncomingWhatsAppMessage(BaseModel):
     message_id: str
+    business_account_id: str | None = None
     sender_phone_number: str | None = None
     business_scoped_user_id: str | None = None
     message_type: str
     text_content: str | None = None
     timestamp: str | None = None
     receiving_phone_number_id: str | None = None
+
+
+class StoredWhatsAppIncomingMessage(BaseModel):
+    """Minimal validated durable record for an authenticated incoming message."""
+
+    whatsapp_message_id: str = Field(min_length=1)
+    sender_phone_number: str | None = None
+    business_scoped_user_id: str | None = None
+    receiving_phone_number_id: str = Field(min_length=1)
+    message_type: str = Field(min_length=1)
+    text_content: str | None = None
+    original_message_timestamp: datetime | None = None
+    received_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    processing_status: Literal["received", "processing", "processed", "failed"] = "received"
+
+    @field_validator("original_message_timestamp", "received_at")
+    @classmethod
+    def require_utc_aware(cls, value: datetime | None) -> datetime | None:
+        if value is not None:
+            if value.tzinfo is None or value.utcoffset() is None:
+                raise ValueError("message timestamps must be timezone-aware")
+            return value.astimezone(timezone.utc)
+        return value
 
 
 class WhatsAppDeliveryStatus(BaseModel):

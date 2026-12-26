@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import json
+from datetime import datetime, timezone
 
 from pydantic import ValidationError
 
@@ -49,6 +50,7 @@ def parse_webhook_payload(
                 messages.append(
                     IncomingWhatsAppMessage(
                         message_id=message.id,
+                        business_account_id=entry.id,
                         sender_phone_number=message.from_,
                         business_scoped_user_id=message.user_id or (contact.user_id if contact else None),
                         message_type=message.type,
@@ -68,3 +70,13 @@ def parse_webhook_payload(
                     )
                 )
     return messages, statuses
+
+
+def original_message_datetime(timestamp: str | None) -> datetime | None:
+    """Convert Meta's Unix-seconds timestamp to an aware UTC datetime."""
+    if timestamp is None:
+        return None
+    try:
+        return datetime.fromtimestamp(float(timestamp), tz=timezone.utc)
+    except (ValueError, OverflowError, OSError) as exc:
+        raise InvalidWebhookPayload from exc
