@@ -7,12 +7,13 @@ from app.schemas.ai_agent import (
     ExamRecord,
     ExamToolOutput,
     RecordReferenceArgs,
+    ReminderRecord,
     TaskToolOutput,
 )
 from app.schemas.academic import AcademicRecordCreate, AcademicRecordUpdate, ExamCreate, ExamUpdate
 
 
-def create_academic_tool_registry(academics, exams, study_planner=None) -> ToolRegistry:
+def create_academic_tool_registry(academics, exams, study_planner=None, reminder_service=None) -> ToolRegistry:
     """Build the normal allowlist and replace only implemented Phase 5 tools."""
     from app.schemas.ai_agent import (
         AssignmentCreateArgs,
@@ -132,6 +133,24 @@ def create_academic_tool_registry(academics, exams, study_planner=None) -> ToolR
         registry.replace(ToolDefinition(
             name, input_model, output_model, handler=handler, mutating=mutating,
         ))
+    if reminder_service is not None:
+        from app.schemas.ai_agent import ReminderListArgs, ReminderSetArgs, ReminderToolOutput
+
+        async def set_reminder(args: ReminderSetArgs, context):
+            reminder = await reminder_service.set_custom(
+                context.student_id, args.reference, args.reminder_at, context.request_id
+            )
+            return ReminderToolOutput(status="success", message="Reminder scheduled; it has not been sent.",
+                item=ReminderRecord(reference=reminder.reminder_id, title=reminder.title,
+                                    remind_at=reminder.remind_at, status="upcoming"))
+
+        async def view_reminders(args: ReminderListArgs, context):
+            return await reminder_service.view(context.student_id, args.status)
+
+        registry.replace(ToolDefinition("set_reminder", ReminderSetArgs, ReminderToolOutput,
+                                        handler=set_reminder, mutating=True))
+        registry.replace(ToolDefinition("view_reminders", ReminderListArgs, ReminderToolOutput,
+                                        handler=view_reminders, mutating=False))
     if study_planner is not None:
         from app.schemas.ai_agent import StudyPlanGenerateArgs, StudyPlanRescheduleArgs, StudyPlanToolOutput
         from app.schemas.study_plan import StudyPlanPreview

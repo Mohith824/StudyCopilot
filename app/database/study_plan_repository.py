@@ -33,6 +33,11 @@ class StudyPlanRepository:
             "start_date": start_date.isoformat(),
         })
 
+    async def list_for_student(self, student_id: str, limit: int = 100):
+        if not ObjectId.is_valid(student_id):
+            return []
+        return await self.collection.find({"student_id": ObjectId(student_id)}).limit(limit).to_list(length=limit)
+
     async def save_preview(self, student_id: str, preview: dict, operation_id: str) -> dict:
         if not ObjectId.is_valid(student_id) or not operation_id:
             raise StudyPlanConflict("invalid_owner_or_operation")

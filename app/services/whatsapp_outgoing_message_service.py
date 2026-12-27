@@ -34,6 +34,9 @@ class WhatsAppOutgoingMessageService:
         *,
         config: Settings = settings,
         worker_id: str = "outgoing-worker",
+        reminders=None,
+        identity_links=None,
+        scheduled_source_validator=None,
     ):
         self.outgoing = outgoing
         self.preferences = preferences
@@ -42,6 +45,9 @@ class WhatsAppOutgoingMessageService:
         self.identification = identification
         self.config = config
         self.worker_id = worker_id
+        self.reminders = reminders
+        self.identity_links = identity_links
+        self.scheduled_source_validator = scheduled_source_validator
 
     async def process_one(self, *, now: datetime | None = None) -> bool:
         now = now or datetime.now(timezone.utc)
@@ -65,12 +71,19 @@ class WhatsAppOutgoingMessageService:
             await self.outgoing.mark_terminal(
                 message.outgoing_message_id, token, "suppressed", reason, now=now
             )
+            if message.source_type == "scheduled_notification" and message.scheduled_reminder_id and self.reminders is not None:
+                await self.reminders.set_status(message.scheduled_reminder_id, "suppressed", reason)
             return True
 
         try:
-            meta_message_id = await self.messaging.send_text(
-                (message.normalized_destination or "").removeprefix("+"), message.reply_content
-            )
+            recipient = (message.normalized_destination or "").removeprefix("+")
+            if message.message_type == "template":
+                meta_message_id = await self.messaging.send_template(
+                    recipient, message.template_name or "", message.template_language_code,
+                    message.template_components,
+                )
+            else:
+                meta_message_id = await self.messaging.send_text(recipient, message.reply_content)
         except WhatsAppRateLimitError:
             if message.attempt_count >= self.config.whatsapp_outgoing_worker_max_attempts:
                 await self.outgoing.mark_terminal(
@@ -106,9 +119,11 @@ class WhatsAppOutgoingMessageService:
             )
             return True
 
-        await self.outgoing.mark_accepted(
+        accepted = await self.outgoing.mark_accepted(
             message.outgoing_message_id, token, meta_message_id, now=now
         )
+        if accepted and message.scheduled_reminder_id and self.reminders is not None:
+            await self.reminders.set_status(message.scheduled_reminder_id, "accepted", None)
         return True
 
     async def _suppression_reason(self, message, now: datetime) -> str | None:
@@ -148,6 +163,36 @@ class WhatsAppOutgoingMessageService:
             return "recipient_not_allowlisted"
         if not self.config.live_outgoing_configuration_ready():
             return "live_configuration_incomplete"
+        if await self.preferences.is_opted_out(
+            message.business_account_id,
+            message.receiving_phone_number_id,
+            message.normalized_destination,
+        ):
+            return "recipient_opted_out"
+        if message.source_type == "scheduled_notification":
+            if message.message_type != "template" or not message.template_name:
+                return "approved_template_unavailable"
+            if self.reminders is None or self.identity_links is None or not message.scheduled_reminder_id:
+                return "scheduled_provenance_unavailable"
+            reminder = await self.reminders.get(message.expected_student_id or "", message.scheduled_reminder_id)
+            if not reminder or reminder.get("status") != "queued" or reminder.get("event_key") != message.source_event_id:
+                return "scheduled_provenance_mismatch"
+            prefs = await self.reminders.get_preferences(message.expected_student_id or "")
+            if not prefs or not prefs.get("opted_in") or reminder.get("reminder_type") not in prefs.get("reminder_types", []):
+                return "reminders_not_enabled"
+            links = await self.identity_links.find_by_student_and_scope(
+                message.expected_student_id or "", message.business_account_id,
+                message.receiving_phone_number_id, active_only=True,
+            )
+            if not any(link.get("normalized_sender_phone_number")
+                       and normalize_phone(link["normalized_sender_phone_number"]) == message.normalized_destination
+                       for link in links):
+                return "verified_identity_no_longer_active"
+            if self.scheduled_source_validator is None:
+                return "scheduled_source_validator_unavailable"
+            if not await self.scheduled_source_validator(message.expected_student_id, message.scheduled_reminder_id):
+                return "scheduled_source_no_longer_current"
+            return None
         source = await self.incoming.get_by_message_id(
             message.receiving_phone_number_id, message.source_incoming_message_id
         )
@@ -170,12 +215,6 @@ class WhatsAppOutgoingMessageService:
         elapsed = now - message.service_window_started_at
         if elapsed < timedelta(0) or elapsed >= timedelta(hours=24):
             return "service_window_expired"
-        if await self.preferences.is_opted_out(
-            message.business_account_id,
-            message.receiving_phone_number_id,
-            message.normalized_destination,
-        ):
-            return "recipient_opted_out"
         if message.requires_verified_identity:
             latest = await self.identification.identify(source)
             if (

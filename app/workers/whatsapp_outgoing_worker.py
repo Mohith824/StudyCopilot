@@ -15,6 +15,14 @@ from app.database.whatsapp_outgoing_message_repository import (
     WhatsAppRecipientPreferenceRepository,
 )
 from app.database.whatsapp_student_identity_repository import WhatsAppStudentIdentityRepository
+from app.database.reminder_repository import ReminderRepository
+from app.database.academic_record_repository import AcademicRecordRepository
+from app.database.exam_repository import ExamRepository
+from app.database.study_plan_repository import StudyPlanRepository
+from app.database.reminder_repository import SchedulerJobRepository
+from app.services.academic_management_service import AcademicManagementService
+from app.services.exam_management_service import ExamManagementService
+from app.services.reminder_service import ReminderService
 from app.services.student_identification_service import StudentIdentificationService
 from app.services.whatsapp_messaging_service import WhatsAppMessagingService
 from app.services.whatsapp_outgoing_message_service import WhatsAppOutgoingMessageService
@@ -54,6 +62,14 @@ async def run_database_worker(stop_event: asyncio.Event) -> None:
         await outgoing_repository.ensure_indexes()
         preferences = WhatsAppRecipientPreferenceRepository(database)
         await preferences.ensure_indexes()
+        reminder_repository = ReminderRepository(database)
+        await reminder_repository.ensure_indexes()
+        academics = AcademicManagementService(AcademicRecordRepository(database), student_repository)
+        exams = ExamManagementService(ExamRepository(database), student_repository)
+        reminder_policy = ReminderService(
+            reminder_repository, student_repository, academics, exams, StudyPlanRepository(database),
+            SchedulerJobRepository(database), config=settings,
+        )
         worker_id = f"{socket.gethostname()}-{uuid4().hex[:12]}"
         identification = StudentIdentificationService(student_repository, identity_repository)
         service = WhatsAppOutgoingMessageService(
@@ -64,6 +80,9 @@ async def run_database_worker(stop_event: asyncio.Event) -> None:
             identification,
             config=settings,
             worker_id=worker_id,
+            reminders=reminder_repository,
+            identity_links=identity_repository,
+            scheduled_source_validator=reminder_policy.is_source_current,
         )
         await run_outgoing_loop(
             service,

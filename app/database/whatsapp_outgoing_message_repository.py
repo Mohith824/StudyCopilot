@@ -15,8 +15,16 @@ class WhatsAppOutgoingMessageRepository:
     def __init__(self, database):
         self.collection = database["whatsapp_outgoing_messages"]
         self.status_events = database["whatsapp_delivery_status_events"]
+        self.reminders = database["student_reminders"]
 
     async def ensure_indexes(self) -> None:
+        # Existing reply rows retain their legacy unique key. New scheduled rows
+        # carry no incoming message ID, so the legacy key must be partial.
+        if hasattr(self.collection, "index_information"):
+            indexes = await self.collection.index_information()
+            info = indexes.get("uq_outgoing_reply_per_scoped_incoming_message")
+            if info and not info.get("partialFilterExpression"):
+                await self.collection.drop_index("uq_outgoing_reply_per_scoped_incoming_message")
         await self.collection.create_index(
             [
                 ("business_account_id", ASCENDING),
@@ -24,7 +32,15 @@ class WhatsAppOutgoingMessageRepository:
                 ("source_incoming_message_id", ASCENDING),
             ],
             unique=True,
+            partialFilterExpression={"source_incoming_message_id": {"$type": "string"}},
             name="uq_outgoing_reply_per_scoped_incoming_message",
+        )
+        await self.collection.create_index(
+            [("business_account_id", ASCENDING), ("receiving_phone_number_id", ASCENDING),
+             ("source_type", ASCENDING), ("source_event_id", ASCENDING)],
+            unique=True,
+            partialFilterExpression={"source_type": "scheduled_notification", "source_event_id": {"$type": "string"}},
+            name="uq_scheduled_outgoing_per_event",
         )
         await self.collection.create_index(
             [("processing_status", ASCENDING), ("next_retry_at", ASCENDING), ("created_at", ASCENDING)],
@@ -54,8 +70,11 @@ class WhatsAppOutgoingMessageRepository:
         query = {
             "business_account_id": message.business_account_id,
             "receiving_phone_number_id": message.receiving_phone_number_id,
-            "source_incoming_message_id": message.source_incoming_message_id,
         }
+        if message.source_type == "scheduled_notification":
+            query.update({"source_type": message.source_type, "source_event_id": message.source_event_id})
+        else:
+            query["source_incoming_message_id"] = message.source_incoming_message_id
         try:
             await self.collection.insert_one(message.model_dump(mode="python"))
             return message, True
@@ -64,6 +83,26 @@ class WhatsAppOutgoingMessageRepository:
             if existing is None:
                 raise
             return WhatsAppOutgoingMessage.model_validate(existing), False
+
+    async def queue_scheduled_notification(self, reminder, student, template_name: str,
+                                           language_code: str, business_account_id: str,
+                                           receiving_phone_number_id: str) -> bool:
+        from app.services.phone_normalization import normalize_phone
+
+        destination = normalize_phone(student["phone_number"])
+        message = WhatsAppOutgoingMessage(
+            source_incoming_message_id=None, source_type="scheduled_notification",
+            source_event_id=reminder["event_key"], scheduled_reminder_id=reminder["reminder_id"],
+            business_account_id=business_account_id, receiving_phone_number_id=receiving_phone_number_id,
+            recipient_identity_kind="phone_number", recipient_identity_key=destination,
+            normalized_destination=destination, requires_verified_identity=True,
+            expected_student_id=str(reminder["student_id"]), message_type="template",
+            template_name=template_name, template_language_code=language_code,
+            template_components=[{"type": "body", "parameters": [{"type": "text", "text": reminder["title"]}]}],
+            reply_content="Approved reminder template notification.", synthetic_source=False,
+        )
+        _saved, created = await self.create_pending(message)
+        return created
 
     async def find_by_source(self, business_account_id: str, receiving_phone_number_id: str, source_message_id: str):
         document = await self.collection.find_one({
@@ -280,7 +319,7 @@ class WhatsAppOutgoingMessageRepository:
     async def _apply_status(self, outgoing_message_id: str, status: str, status_at: datetime) -> None:
         rank = DELIVERY_RANK[status]
         order = status_at.timestamp() * 10 + rank
-        await self.collection.update_one(
+        result = await self.collection.update_one(
             {
                 "outgoing_message_id": outgoing_message_id,
                 "processing_status": "accepted",
@@ -298,6 +337,15 @@ class WhatsAppOutgoingMessageRepository:
                 "delivery_status_order": order,
             }},
         )
+        if result.modified_count:
+            outgoing = await self.collection.find_one({"outgoing_message_id": outgoing_message_id})
+            reminder_id = outgoing.get("scheduled_reminder_id") if outgoing else None
+            if reminder_id:
+                reminder_status = "delivered" if status in {"delivered", "read"} else "accepted" if status == "sent" else "failed"
+                await self.reminders.update_one(
+                    {"reminder_id": reminder_id, "status": {"$in": ["queued", "accepted"]}},
+                    {"$set": {"status": reminder_status, "updated_at": datetime.now(timezone.utc)}},
+                )
 
 
 class WhatsAppRecipientPreferenceRepository:

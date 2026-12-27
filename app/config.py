@@ -46,6 +46,19 @@ class Settings(BaseSettings):
     ai_request_timeout_seconds: float = Field(default=20.0, gt=0, le=120)
     ai_max_retries: int = Field(default=1, ge=0, le=5)
     ai_max_output_tokens: int = Field(default=512, ge=32, le=8192)
+    scheduler_poll_interval_seconds: float = Field(default=2.0, gt=0, le=300)
+    scheduler_job_batch_size: int = Field(default=25, ge=1, le=500)
+    scheduler_max_attempts: int = Field(default=5, ge=1, le=20)
+    scheduler_lease_seconds: int = Field(default=60, ge=5, le=3600)
+    scheduler_retry_base_seconds: int = Field(default=10, ge=1)
+    scheduler_retry_max_seconds: int = Field(default=900, ge=1)
+    reminder_assignment_lead_minutes: int = Field(default=1440, ge=1, le=10080)
+    reminder_exam_lead_minutes: str = "4320,1440"
+    reminder_study_session_lead_minutes: int = Field(default=15, ge=1, le=1440)
+    reminder_date_only_local_time: str = "09:00"
+    reminder_catchup_window_minutes: int = Field(default=120, ge=1, le=10080)
+    reminder_template_name: str = ""
+    reminder_template_language: str = "en_US"
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
 

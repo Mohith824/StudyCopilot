@@ -417,3 +417,27 @@ python scripts/test_academic_management.py --mongo-test-db studypilot_phase5_tes
 ```
 
 The script requires `MONGODB_URI` and exact confirmation `USE NON-PRODUCTION DATABASE studypilot_phase5_test`. Do not select a live database. Existing academic collections and indexes are not dropped or migrated. Soft-deleted records are retained as idempotency tombstones; a retention and purge policy is still needed. The agent's pending confirmation memory is in-process and is not durable across a process restart. The tools are not connected to live WhatsApp processing, and no live Gemini request is used by these tests.
+
+## Durable scheduler and reminders (Phases 6A/6B)
+
+The scheduler is a separate process (`python -m app.workers.scheduler_worker`) and is not started by either FastAPI application or the incoming/outgoing WhatsApp workers. It reconciles open academic records and pending study sessions into owner-scoped reminders in `student_reminders`, and durable due work in `scheduler_jobs`. Unique owner/event and job-key indexes, atomic `find_one_and_update` claims, claim tokens, leases, bounded attempts, and capped exponential backoff make retries safe across concurrent workers and restarts. Reconciliation pages through students over successive polls so a large student collection does not permanently starve after its first batch.
+
+Default timing is one day before an assignment/task, three days and one day before an unready exam, and 15 minutes before a pending study session. Date-only deadlines keep the time unknown and use the configured local notification time (`09:00` by default); times are converted through the student's IANA timezone and stored UTC-aware. Notification times are shifted into the preferred-hours window and outside quiet hours. For explicit custom reminders, the internal agent tool requires the existing confirmation flow and an aware future timestamp. Preferences are opt-in by default. The internal tools currently expose setting and viewing reminders; service operations also support update and cancellation. Reminder content is deterministic and contains only a short event title.
+
+Scheduled notifications enter the durable WhatsApp outbox as a distinct `scheduled_notification` source with no fabricated incoming-message ID. The scheduler rechecks the source record, consent, current verified identity, recipient opt-out, and notification window. The outgoing worker rechecks current source state and identity again immediately before dispatch. Outside WhatsApp's customer-service window, only a configured approved template can be queued; if `REMINDER_TEMPLATE_NAME` is empty the reminder is suppressed and no API request is made. Delivery still requires the separate pre-existing explicit live database, recipient allowlist, operator confirmation, and live-delivery gates. Phase 6 tests do not send real messages.
+
+Scheduler settings in `.env.example` control poll interval, page/batch size, lease, maximum attempts, and retry bounds. Reminder settings control lead times, local time for date-only events, catch-up window, and optional approved template name/language. Run the scheduler in its own process only after configuring MongoDB:
+
+```powershell
+python -m app.workers.scheduler_worker
+```
+
+Run the offline synthetic reminder smoke test, or opt into a dedicated isolated MongoDB database (name must contain `test`, `sandbox`, or `dev`, differ from `MONGODB_DB_NAME`, and be confirmed exactly):
+
+```powershell
+python scripts/test_reminders.py
+python scripts/test_reminders.py --mongo-test-db studypilot_phase6_test --debug
+python -m pytest -q
+```
+
+The MongoDB smoke uses 15-second connection/server-selection timeouts and removes only its randomly keyed synthetic reminder and scheduler job. No collection or index is dropped. Scheduled delivery is at-least-once across the database/outbox boundary; the outbox unique source key prevents duplicate queue rows, while uncertain Meta acceptance remains non-retryable. This is not an exactly-once guarantee. Retention/deletion policy for reminder and scheduler history, preference-management user conversation UX, approved template deployment, and monitoring/alerting remain operational work. No new public reminder API was added and the agent remains disconnected from live WhatsApp processing.
