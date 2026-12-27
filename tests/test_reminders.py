@@ -138,6 +138,18 @@ async def test_exam_defaults_create_three_day_and_one_day_reminders():
 
 
 @pytest.mark.anyio
+async def test_reconcile_reads_iso_serialized_study_session_timestamps():
+    start = datetime(2035, 2, 2, 10, 0, tzinfo=timezone.utc)
+    plans = Plans([{"current": {"sessions": [{"session_id": "session-iso", "source_title": "Synthetic study",
+        "subject": "Synthetic AI", "starts_at": start.isoformat(), "state": "pending"}]}}])
+    store, jobs = ReminderStore(), Jobs()
+    await service(plans=plans, store=store, jobs=jobs).reconcile_student(str(OWNER), jobs)
+    reminder = next(iter(store.docs.values()))
+    assert reminder["remind_at"] == start - timedelta(minutes=15)
+    assert reminder["event_at"] == start
+
+
+@pytest.mark.anyio
 async def test_custom_reminder_requires_explicit_future_aware_datetime_and_owner():
     store, jobs = ReminderStore(), Jobs()
     svc = service(store=store, jobs=jobs)
@@ -215,7 +227,10 @@ def test_mongo_object_ids_and_internal_fields_validate_at_reminder_schema_bounda
 @pytest.mark.anyio
 async def test_recovered_scheduler_job_does_not_demote_already_queued_reminder():
     store, jobs = ReminderStore(), Jobs()
-    svc = service(store=store, jobs=jobs)
+    store.prefs[str(OWNER)] = {"student_id": OWNER, "opted_in": True, "reminder_types": ["custom"],
+        "timezone": "Asia/Kolkata", "preferred_start": time(0), "preferred_end": time(23, 59), "updated_at": NOW}
+    svc = service(store=store, jobs=jobs, config=Settings(_env_file=None, whatsapp_business_account_id="biz",
+        whatsapp_phone_number_id="phone-id", reminder_template_name="approved"))
     reminder = await svc.set_custom(str(OWNER), "Synthetic", NOW + timedelta(minutes=1), "op-queued")
     row = next(iter(store.docs.values()))
     row["status"] = "queued"
@@ -224,10 +239,17 @@ async def test_recovered_scheduler_job_does_not_demote_already_queued_reminder()
     class JobRepo:
         def __init__(self): self.completed = []
         async def complete(self, job_id, token, *, now): self.completed.append((job_id, token))
+    class Links:
+        async def find_by_student_and_scope(self, *_args, **_kwargs):
+            return [{"normalized_sender_phone_number": "+15551234567"}]
+    class RecipientPreferences:
+        async def is_opted_out(self, *_args): return False
+    class Outbox:
+        async def queue_scheduled_notification(self, *_args): return False
 
     job_repo = JobRepo()
     result = await svc.dispatch_due_job({"student_id": OWNER, "reminder_id": reminder.reminder_id,
-        "job_id": "job-1", "claim_token": "fresh-claim"}, job_repo, None, None, None)
+        "job_id": "job-1", "claim_token": "fresh-claim"}, job_repo, Outbox(), Links(), RecipientPreferences())
     assert result == "already_queued"
     assert row["status"] == "queued"
     assert job_repo.completed == [("job-1", "fresh-claim")]

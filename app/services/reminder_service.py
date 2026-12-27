@@ -124,7 +124,9 @@ class ReminderService:
                 for session in plan_doc.get("current", {}).get("sessions", []):
                     if session.get("state") != "pending":
                         continue
-                    start = session["starts_at"]
+                    start = _parse_datetime(session.get("starts_at"))
+                    if start is None:
+                        continue
                     due = start - timedelta(minutes=self.config.reminder_study_session_lead_minutes)
                     events.append(("study_session", session["session_id"], session["source_title"],
                                    f"Study session coming up: {session['source_title']} ({session['subject']}).", due, start, "study_session", start.date(), start.time()))
@@ -149,12 +151,6 @@ class ReminderService:
         if not reminder or reminder.get("status") in {"cancelled", "expired", "accepted", "delivered"}:
             await scheduler_jobs.complete(job["job_id"], job["claim_token"], now=now)
             return "obsolete"
-        # A previous attempt may have inserted the outbox row and then crashed
-        # before completing this scheduler job. Preserve the queued state and
-        # let the outbox's own idempotent worker own delivery from here.
-        if reminder.get("status") == "queued":
-            await scheduler_jobs.complete(job["job_id"], job["claim_token"], now=now)
-            return "already_queued"
         if reminder["remind_at"] > now:
             await scheduler_jobs.complete(job["job_id"], job["claim_token"], now=now)
             return "rescheduled"
@@ -203,14 +199,17 @@ class ReminderService:
             await self.reminders.set_status(reminder["reminder_id"], "suppressed", "approved_template_unavailable")
             await scheduler_jobs.complete(job["job_id"], job["claim_token"], now=now)
             return "suppressed"
+        # Set the provenance state before creating the outbox row. If the
+        # process stops between these writes, scheduler retry repeats the
+        # unique outbox insert and safely completes the handoff.
+        await self.reminders.set_status(reminder["reminder_id"], "queued", None)
         queued = await outbox.queue_scheduled_notification(
             reminder, student, template, self.config.reminder_template_language,
             self.config.whatsapp_business_account_id or "", self.config.whatsapp_phone_number_id or "",
         )
-        await self.reminders.set_status(reminder["reminder_id"], "queued" if queued else "suppressed",
-                                        None if queued else "outbox_duplicate_or_unavailable")
+        # False means an idempotent outbox duplicate; the existing row owns delivery.
         await scheduler_jobs.complete(job["job_id"], job["claim_token"], now=now)
-        return "queued" if queued else "suppressed"
+        return "queued" if queued else "already_queued"
 
     async def _student(self, student_id):
         if not ObjectId.is_valid(student_id):
@@ -242,7 +241,7 @@ class ReminderService:
             plans = await self.plans.list_for_student(student_id)
             return any(session.get("session_id") == source_id and session.get("state") == "pending"
                        and session.get("source_title") == reminder.get("title")
-                       and session.get("starts_at") == reminder.get("event_at")
+                       and _parse_datetime(session.get("starts_at")) == reminder.get("event_at")
                        for doc in plans for session in doc.get("current", {}).get("sessions", []))
         return False
 
@@ -301,6 +300,18 @@ def _event_datetime(day, clock, zone):
     if day is None or clock is None:
         return None
     return datetime.combine(day, clock, zone).astimezone(timezone.utc)
+
+
+def _parse_datetime(value):
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return parsed.astimezone(timezone.utc) if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    return None
 
 
 def _within_notification_hours(value, zone, preferences):

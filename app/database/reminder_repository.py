@@ -1,6 +1,6 @@
 """Owner-scoped reminders and durable scheduler job claims."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 import secrets
 
 from bson import ObjectId
@@ -117,6 +117,9 @@ class ReminderRepository:
     async def set_preferences(self, student_id: str, values: dict):
         if not ObjectId.is_valid(student_id):
             raise ValueError("invalid student owner")
+        # BSON has no time-only type. Persist local clock preferences as ISO text
+        # and let the validated preference schemas parse them back to `time`.
+        values = {key: value.isoformat() if isinstance(value, time) else value for key, value in values.items()}
         values = {**values, "updated_at": datetime.now(timezone.utc)}
         return await self.preferences.find_one_and_update(
             {"student_id": ObjectId(student_id)}, {"$set": values, "$setOnInsert": {"student_id": ObjectId(student_id)}},
@@ -150,6 +153,48 @@ class SchedulerJobRepository:
                           "next_attempt_at": None, "sanitized_error_code": None, "updated_at": now}},
             )
         return result
+
+    async def upsert_summary(self, *, job_id: str, job_key: str, student_id: str,
+                             summary_type: str, period_start: str, due_at: datetime, now: datetime):
+        if summary_type not in {"daily_briefing", "weekly_summary"}:
+            raise ValueError("unsupported academic summary job type")
+        pending = await self.collection.update_one(
+            {"job_key": job_key, "status": "pending"},
+            {"$set": {"due_at": due_at, "updated_at": now}},
+        )
+        if pending.matched_count:
+            return pending
+        try:
+            return await self.collection.update_one(
+                {"job_key": job_key},
+                {"$setOnInsert": {"job_id": job_id, "job_key": job_key, "job_type": summary_type,
+                                  "summary_type": summary_type, "period_start": period_start,
+                                  "student_id": ObjectId(student_id), "due_at": due_at, "status": "pending",
+                                  "attempt_count": 0, "created_at": now, "updated_at": now}},
+                upsert=True,
+            )
+        except DuplicateKeyError:
+            # Concurrent scheduler reconciliation may race on the unique key.
+            # The winning row is the one durable job for this owner/period.
+            existing = await self.collection.find_one({"job_key": job_key})
+            if existing is None:
+                raise
+            return existing
+
+    async def cancel_summary_jobs(self, student_id: str, summary_type: str, *, keep_period_start: str | None, now: datetime):
+        if not ObjectId.is_valid(student_id):
+            return 0
+        query = {"student_id": ObjectId(student_id), "job_type": summary_type, "status": "pending"}
+        query["period_start"] = {"$ne": keep_period_start} if keep_period_start else {"$exists": True}
+        expired = await self.collection.update_many(
+            {**query, "due_at": {"$lte": now}},
+            {"$set": {"status": "expired", "sanitized_error_code": "summary_catchup_expired", "updated_at": now}},
+        )
+        replaced = await self.collection.update_many(
+            {**query, "due_at": {"$gt": now}},
+            {"$set": {"status": "completed", "sanitized_error_code": "summary_schedule_replaced", "updated_at": now}},
+        )
+        return expired.modified_count + replaced.modified_count
 
     async def claim_next(self, worker_id: str, *, lease_seconds: int, max_attempts: int, now: datetime):
         return await self.collection.find_one_and_update(

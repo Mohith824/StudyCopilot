@@ -33,6 +33,7 @@ class StoredReminder(ReminderSchema):
     suppression_reason: str | None = Field(default=None, max_length=64)
     created_at: datetime
     updated_at: datetime
+
     applied_operation_ids: list[str] = Field(default_factory=list, exclude=True)
 
     @field_validator("student_id", mode="before")
@@ -66,6 +67,11 @@ class ReminderPreferences(ReminderSchema):
     preferred_end: time = time(20, 0)
     quiet_start: time | None = None
     quiet_end: time | None = None
+    daily_briefing_enabled: bool = False
+    daily_briefing_local_time: time = time(8, 0)
+    weekly_summary_enabled: bool = False
+    weekly_summary_day: int = Field(default=0, ge=0, le=6)
+    weekly_summary_local_time: time = time(9, 0)
     timezone: str = "Asia/Kolkata"
     updated_at: datetime
 
@@ -109,8 +115,11 @@ class ReminderPreferences(ReminderSchema):
 class SchedulerJob(ReminderSchema):
     job_id: str = Field(min_length=1, max_length=64)
     job_key: str = Field(min_length=1, max_length=128)
-    reminder_id: str = Field(min_length=1, max_length=64)
+    reminder_id: str | None = Field(default=None, min_length=1, max_length=64)
     student_id: str = Field(min_length=1, max_length=64)
+    job_type: Literal["reminder", "daily_briefing", "weekly_summary"] = "reminder"
+    summary_type: Literal["daily_briefing", "weekly_summary"] | None = None
+    period_start: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     due_at: datetime
     status: Literal["pending", "processing", "completed", "failed", "expired"] = "pending"
     attempt_count: int = Field(default=0, ge=0)
@@ -121,6 +130,14 @@ class SchedulerJob(ReminderSchema):
     sanitized_error_code: str | None = Field(default=None, max_length=64)
     created_at: datetime
     updated_at: datetime
+
+    @model_validator(mode="after")
+    def validate_job_payload(self):
+        if self.job_type == "reminder" and self.reminder_id is None:
+            raise ValueError("reminder jobs require a reminder ID")
+        if self.job_type in {"daily_briefing", "weekly_summary"} and (self.summary_type != self.job_type or not self.period_start):
+            raise ValueError("summary jobs require matching type and reporting period")
+        return self
 
     @field_validator("due_at", "next_attempt_at", "lease_expires_at", "created_at", "updated_at")
     @classmethod

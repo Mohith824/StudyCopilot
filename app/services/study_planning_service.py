@@ -165,6 +165,17 @@ class StudyPlanningService:
                                      preferences=preferences, priority_overrides=priority_overrides)
         return preview
 
+    async def ranked_priorities(self, student_id: str, on_date: date | None = None) -> list[dict]:
+        """Expose the existing deterministic scoring order for briefing text."""
+        context = await self._context(student_id)
+        zone = ZoneInfo(context.timezone)
+        today = on_date or self.clock().astimezone(zone).date()
+        items = self._work_items(context, set(context.subjects), today, 1, today, {})
+        items.sort(key=lambda item: (-item["score"], item["due_date"] or date.max,
+                                     item["type"], item["title"].casefold(), item["source_id"]))
+        return [{"source_id": item["source_id"], "title": item["title"], "subject": item["subject"],
+                 "score": item["score"], "explanation": item["explanation"]} for item in items]
+
     async def update_session(self, student_id: str, *, period: str, start_date: date, plan_version: int,
                              state_version: int, session_id: str, new_state: str, operation_id: str,
                              actual_completed_minutes: int | None = None) -> StudyPlanSnapshot:
@@ -186,6 +197,7 @@ class StudyPlanningService:
         changes = {"state": new_state}
         if new_state == "completed":
             changes["actual_completed_minutes"] = actual_completed_minutes
+            changes["completed_at"] = self.clock().astimezone(timezone.utc)
         changed = await self.repository.update_session(
             student_id, {"period": period, "start_date": start_date.isoformat(), "plan_version": plan_version},
             state_version, operation_id, session_id, changes,

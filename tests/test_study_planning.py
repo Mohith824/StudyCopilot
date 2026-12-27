@@ -1,6 +1,6 @@
 """Synthetic tests for deterministic planning and durable plan contracts."""
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from bson import ObjectId
 import pytest
 
@@ -216,6 +216,7 @@ async def test_manual_session_completion_tracks_actual_separately_and_replay_is_
                                         new_state="completed", operation_id="session-op", actual_completed_minutes=35)
     assert done.sessions[0].planned_duration_minutes == 50
     assert done.sessions[0].actual_completed_minutes == 35
+    assert done.sessions[0].completed_at is not None and done.sessions[0].completed_at.utcoffset() == timedelta(0)
     replay = await service.update_session(STUDENT, period="daily", start_date=date(2030, 5, 1),
                                           plan_version=1, state_version=0, session_id=saved.sessions[0].session_id,
                                           new_state="completed", operation_id="session-op", actual_completed_minutes=35)

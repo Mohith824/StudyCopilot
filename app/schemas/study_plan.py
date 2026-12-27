@@ -20,13 +20,16 @@ class PlannedSession(StudyPlanSchema):
     planned_duration_minutes: int = Field(ge=1, le=1440)
     state: Literal["pending", "in_progress", "completed", "skipped"] = "pending"
     actual_completed_minutes: int | None = Field(default=None, ge=0, le=1440)
+    completed_at: datetime | None = None
     priority_score: float = Field(ge=0, le=100)
     priority_explanation: str = Field(min_length=1, max_length=400)
     duration_is_estimated: bool = True
 
-    @field_validator("starts_at")
+    @field_validator("starts_at", "completed_at")
     @classmethod
-    def utc_start(cls, value: datetime) -> datetime:
+    def utc_start(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("session start must be timezone-aware")
         return value.astimezone(timezone.utc)

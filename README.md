@@ -441,3 +441,23 @@ python -m pytest -q
 ```
 
 The MongoDB smoke uses 15-second connection/server-selection timeouts and removes only its randomly keyed synthetic reminder and scheduler job. No collection or index is dropped. Scheduled delivery is at-least-once across the database/outbox boundary; the outbox unique source key prevents duplicate queue rows, while uncertain Meta acceptance remains non-retryable. This is not an exactly-once guarantee. Retention/deletion policy for reminder and scheduler history, preference-management user conversation UX, approved template deployment, and monitoring/alerting remain operational work. No new public reminder API was added and the agent remains disconnected from live WhatsApp processing.
+
+### Daily briefings and weekly academic summaries (Phases 6C/6D)
+
+The same scheduler now creates distinct `daily_briefing` and `weekly_summary` jobs in `scheduler_jobs`. A per-student preference document in the existing `student_reminder_preferences` collection controls explicit daily and weekly opt-ins, local delivery times, weekly weekday (Monday is `0` through Sunday `6`), and timezone. Both are disabled by default. Existing preferred-hours and quiet-hours settings shift scheduled delivery times; account-level WhatsApp opt-out still suppresses delivery. Jobs use a unique student/type/report-period key. Generated content is audited in `academic_summaries`, with a unique student/type/period index; the same snapshot and outbox source key are reused on retry. Missed jobs expire after `ACADEMIC_SUMMARY_CATCHUP_WINDOW_MINUTES` (default 120).
+
+A daily briefing reports active tasks/assignments due today, open overdue work, deadlines in the following seven days, exams in the following seven days, today's saved sessions, and deterministic priorities from the Phase 5 planner. If no saved daily plan exists and the student has a configured daily study duration and subjects, it includes a proposed schedule marked as not saved. It never saves or replaces a plan during reporting. Missing availability produces the rest of the briefing without a proposed schedule.
+
+Weekly reports cover the preceding Monday through Sunday in the student's timezone, converted to UTC boundaries for timestamp comparisons. Task and assignment completion counts use each record's `completed_at` within that period. Planned study minutes sum the planned durations for sessions scheduled during that week. Actual logged minutes sum only explicit `actual_completed_minutes` for sessions with an explicit `completed_at` in that week. Older completed sessions with no completion timestamp or no logged duration are identified as incomplete data and are not assigned an invented time. Subject totals separate scheduled planned time from completed logged time. Completion rate is **records due during the week that were completed by the end of that week ÷ all task and assignment records due during the week**. It is “not enough data” when the denominator is zero or legacy completed records lack the timestamp needed to determine whether they count. Pending and overdue counts describe current open work at report generation. Upcoming deadlines/exams cover the next seven local days.
+
+Scheduled summaries are stored before queueing, use an outbox source distinct from incoming messages, and are revalidated against current academic records immediately before sending. The persisted lifecycle distinguishes generated, queued, suppressed, accepted, delivered, failed, and expired summaries; “accepted” means Meta accepted the request, not that the recipient received it. Delivery still requires the existing live database, recipient allowlist, operator confirmation, current verified phone linkage, opt-out and quiet-hour checks, and a configured approved template. `DAILY_BRIEFING_TEMPLATE_NAME` and `WEEKLY_SUMMARY_TEMPLATE_NAME` are blank by default, so scheduled summary delivery is suppressed until an approved template is configured. No live Meta request is made by the smoke test.
+
+Run the summary smoke locally and, only when needed, against a separately named and confirmed test database:
+
+```powershell
+python scripts/test_academic_summaries.py
+python scripts/test_academic_summaries.py --mongo-test-db studypilot_phase6c_test --debug
+python -m pytest -q
+```
+
+The MongoDB smoke uses at least 15-second connection and server-selection timeouts, one stable owner ID for each synthetic run, and owner-scoped cleanup of only its summary and scheduler records. It does not enqueue an outgoing message or contact WhatsApp.

@@ -17,6 +17,7 @@ class WhatsAppOutgoingMessage(BaseModel):
     source_type: Literal["incoming_reply", "scheduled_notification"] = "incoming_reply"
     source_event_id: str | None = Field(default=None, min_length=1, max_length=128)
     scheduled_reminder_id: str | None = Field(default=None, max_length=64)
+    scheduled_summary_id: str | None = Field(default=None, max_length=64)
     business_account_id: str = Field(min_length=1)
     receiving_phone_number_id: str = Field(min_length=1)
     recipient_identity_kind: Literal["phone_number", "business_scoped_user_id"]
@@ -70,8 +71,13 @@ class WhatsAppOutgoingMessage(BaseModel):
     def validate_destination(self):
         if self.source_type == "incoming_reply" and not self.source_incoming_message_id:
             raise ValueError("incoming replies require a real incoming message ID")
-        if self.source_type == "scheduled_notification" and (self.source_incoming_message_id is not None or not self.source_event_id):
-            raise ValueError("scheduled notifications require a source event ID and no incoming message ID")
+        if self.source_type == "scheduled_notification":
+            if self.source_incoming_message_id is not None or not self.source_event_id:
+                raise ValueError("scheduled notifications require a source event ID and no incoming message ID")
+            if bool(self.scheduled_reminder_id) == bool(self.scheduled_summary_id):
+                raise ValueError("scheduled notifications must reference exactly one reminder or academic summary")
+        elif self.scheduled_reminder_id is not None or self.scheduled_summary_id is not None:
+            raise ValueError("incoming replies cannot carry scheduled record references")
         if self.message_type == "template" and not self.template_name:
             raise ValueError("template messages require a template name")
         if self.recipient_identity_kind == "phone_number":

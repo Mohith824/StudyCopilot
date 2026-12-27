@@ -16,6 +16,7 @@ class WhatsAppOutgoingMessageRepository:
         self.collection = database["whatsapp_outgoing_messages"]
         self.status_events = database["whatsapp_delivery_status_events"]
         self.reminders = database["student_reminders"]
+        self.summaries = database["academic_summaries"]
 
     async def ensure_indexes(self) -> None:
         # Existing reply rows retain their legacy unique key. New scheduled rows
@@ -100,6 +101,25 @@ class WhatsAppOutgoingMessageRepository:
             template_name=template_name, template_language_code=language_code,
             template_components=[{"type": "body", "parameters": [{"type": "text", "text": reminder["title"]}]}],
             reply_content="Approved reminder template notification.", synthetic_source=False,
+        )
+        _saved, created = await self.create_pending(message)
+        return created
+
+    async def queue_scheduled_summary(self, summary, student, template_name: str, language_code: str,
+                                      business_account_id: str, receiving_phone_number_id: str) -> bool:
+        from app.services.phone_normalization import normalize_phone
+
+        destination = normalize_phone(student["phone_number"])
+        message = WhatsAppOutgoingMessage(
+            source_incoming_message_id=None, source_type="scheduled_notification",
+            source_event_id=summary.summary_id, scheduled_summary_id=summary.summary_id,
+            business_account_id=business_account_id, receiving_phone_number_id=receiving_phone_number_id,
+            recipient_identity_kind="phone_number", recipient_identity_key=destination,
+            normalized_destination=destination, requires_verified_identity=True,
+            expected_student_id=summary.student_id, message_type="template",
+            template_name=template_name, template_language_code=language_code,
+            template_components=[{"type": "body", "parameters": [{"type": "text", "text": summary.content[:900]}]}],
+            reply_content="Approved academic summary template notification.", synthetic_source=False,
         )
         _saved, created = await self.create_pending(message)
         return created
@@ -345,6 +365,14 @@ class WhatsAppOutgoingMessageRepository:
                 await self.reminders.update_one(
                     {"reminder_id": reminder_id, "status": {"$in": ["queued", "accepted"]}},
                     {"$set": {"status": reminder_status, "updated_at": datetime.now(timezone.utc)}},
+                )
+            summary_id = outgoing.get("scheduled_summary_id") if outgoing else None
+            if summary_id:
+                summary_status = "delivered" if status in {"delivered", "read"} else "accepted" if status == "sent" else "failed"
+                await self.summaries.update_one(
+                    {"summary_id": summary_id, "status": {"$in": ["queued", "accepted"]}},
+                    {"$set": {"status": summary_status, "suppression_reason": "meta_delivery_failed" if status == "failed" else None,
+                              "updated_at": datetime.now(timezone.utc)}},
                 )
 
 

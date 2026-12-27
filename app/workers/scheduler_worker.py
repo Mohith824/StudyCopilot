@@ -12,11 +12,15 @@ from app.config import settings
 from app.database.academic_record_repository import AcademicRecordRepository
 from app.database.exam_repository import ExamRepository
 from app.database.reminder_repository import ReminderRepository, SchedulerJobRepository
+from app.database.academic_summary_repository import AcademicSummaryRepository
 from app.database.student_repository import StudentRepository
 from app.database.study_plan_repository import StudyPlanRepository
 from app.services.academic_management_service import AcademicManagementService
 from app.services.exam_management_service import ExamManagementService
 from app.services.reminder_service import ReminderService
+from app.services.academic_context_service import AcademicContextService
+from app.services.study_planning_service import StudyPlanningService
+from app.services.academic_summary_service import AcademicSummaryService
 from app.database.whatsapp_outgoing_message_repository import WhatsAppOutgoingMessageRepository, WhatsAppRecipientPreferenceRepository
 from app.database.whatsapp_student_identity_repository import WhatsAppStudentIdentityRepository
 
@@ -28,15 +32,23 @@ class SchedulerWorker:
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.students = StudentRepository(database)
         self.reminders = ReminderRepository(database)
+        self.summaries = AcademicSummaryRepository(database)
         self.jobs = SchedulerJobRepository(database)
         self.outbox = WhatsAppOutgoingMessageRepository(database)
         self.identity_links = WhatsAppStudentIdentityRepository(database)
         self.recipient_preferences = WhatsAppRecipientPreferenceRepository(database)
         academics = AcademicManagementService(AcademicRecordRepository(database), self.students)
         exams = ExamManagementService(ExamRepository(database), self.students)
+        self.academics = academics
+        self.exams = exams
+        self.plans = StudyPlanRepository(database)
         self.reminder_service = ReminderService(self.reminders, self.students, academics, exams,
-                                                StudyPlanRepository(database), self.jobs,
+                                                self.plans, self.jobs,
                                                 config=config, clock=self.clock)
+        context = AcademicContextService(self.students, academics, exams)
+        planner = StudyPlanningService(self.plans, context, clock=self.clock)
+        self.summary_service = AcademicSummaryService(self.students, academics, exams, self.plans, planner,
+            self.summaries, self.reminders, self.jobs, config=config, clock=self.clock)
         self.worker_id = worker_id
         self._student_cursor = None
 
@@ -46,6 +58,7 @@ class SchedulerWorker:
         await ExamRepository(self.database).ensure_indexes()
         await StudyPlanRepository(self.database).ensure_indexes()
         await self.reminders.ensure_indexes()
+        await self.summaries.ensure_indexes()
         await self.jobs.ensure_indexes()
         await self.outbox.ensure_indexes()
         await self.identity_links.ensure_indexes()
@@ -66,6 +79,7 @@ class SchedulerWorker:
             self._student_cursor = None
         for student in students:
             await self.reminder_service.reconcile_student(str(student["_id"]), self.jobs)
+            await self.summary_service.reconcile_student(str(student["_id"]))
         now = self.clock().astimezone(timezone.utc)
         await self.jobs.recover_expired(now=now, max_attempts=self.config.scheduler_max_attempts)
         processed = 0
@@ -76,8 +90,12 @@ class SchedulerWorker:
                 break
             processed += 1
             try:
-                await self.reminder_service.dispatch_due_job(job, self.jobs, self.outbox,
-                                                             self.identity_links, self.recipient_preferences)
+                if job.get("job_type") in {"daily_briefing", "weekly_summary"}:
+                    await self.summary_service.dispatch_job(job, self.jobs, self.outbox,
+                                                            self.identity_links, self.recipient_preferences)
+                else:
+                    await self.reminder_service.dispatch_due_job(job, self.jobs, self.outbox,
+                                                                 self.identity_links, self.recipient_preferences)
             except Exception:
                 attempt = int(job.get("attempt_count", 1))
                 if attempt >= self.config.scheduler_max_attempts:

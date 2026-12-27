@@ -16,6 +16,7 @@ from app.database.whatsapp_outgoing_message_repository import (
 )
 from app.database.whatsapp_student_identity_repository import WhatsAppStudentIdentityRepository
 from app.database.reminder_repository import ReminderRepository
+from app.database.academic_summary_repository import AcademicSummaryRepository
 from app.database.academic_record_repository import AcademicRecordRepository
 from app.database.exam_repository import ExamRepository
 from app.database.study_plan_repository import StudyPlanRepository
@@ -23,6 +24,9 @@ from app.database.reminder_repository import SchedulerJobRepository
 from app.services.academic_management_service import AcademicManagementService
 from app.services.exam_management_service import ExamManagementService
 from app.services.reminder_service import ReminderService
+from app.services.academic_context_service import AcademicContextService
+from app.services.study_planning_service import StudyPlanningService
+from app.services.academic_summary_service import AcademicSummaryService
 from app.services.student_identification_service import StudentIdentificationService
 from app.services.whatsapp_messaging_service import WhatsAppMessagingService
 from app.services.whatsapp_outgoing_message_service import WhatsAppOutgoingMessageService
@@ -64,12 +68,24 @@ async def run_database_worker(stop_event: asyncio.Event) -> None:
         await preferences.ensure_indexes()
         reminder_repository = ReminderRepository(database)
         await reminder_repository.ensure_indexes()
-        academics = AcademicManagementService(AcademicRecordRepository(database), student_repository)
-        exams = ExamManagementService(ExamRepository(database), student_repository)
+        academic_repository = AcademicRecordRepository(database)
+        await academic_repository.ensure_indexes()
+        exam_repository = ExamRepository(database)
+        await exam_repository.ensure_indexes()
+        academics = AcademicManagementService(academic_repository, student_repository)
+        exams = ExamManagementService(exam_repository, student_repository)
+        plan_repository = StudyPlanRepository(database)
+        await plan_repository.ensure_indexes()
+        summary_repository = AcademicSummaryRepository(database)
+        await summary_repository.ensure_indexes()
         reminder_policy = ReminderService(
-            reminder_repository, student_repository, academics, exams, StudyPlanRepository(database),
+            reminder_repository, student_repository, academics, exams, plan_repository,
             SchedulerJobRepository(database), config=settings,
         )
+        context_service = AcademicContextService(student_repository, academics, exams)
+        planner = StudyPlanningService(plan_repository, context_service)
+        summary_policy = AcademicSummaryService(student_repository, academics, exams, plan_repository, planner,
+            summary_repository, reminder_repository, SchedulerJobRepository(database), config=settings)
         worker_id = f"{socket.gethostname()}-{uuid4().hex[:12]}"
         identification = StudentIdentificationService(student_repository, identity_repository)
         service = WhatsAppOutgoingMessageService(
@@ -82,7 +98,9 @@ async def run_database_worker(stop_event: asyncio.Event) -> None:
             worker_id=worker_id,
             reminders=reminder_repository,
             identity_links=identity_repository,
+            summaries=summary_repository,
             scheduled_source_validator=reminder_policy.is_source_current,
+            scheduled_summary_validator=summary_policy.is_current,
         )
         await run_outgoing_loop(
             service,

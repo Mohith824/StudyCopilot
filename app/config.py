@@ -59,6 +59,10 @@ class Settings(BaseSettings):
     reminder_catchup_window_minutes: int = Field(default=120, ge=1, le=10080)
     reminder_template_name: str = ""
     reminder_template_language: str = "en_US"
+    academic_summary_catchup_window_minutes: int = Field(default=120, ge=1, le=10080)
+    daily_briefing_template_name: str = ""
+    weekly_summary_template_name: str = ""
+    academic_summary_template_language: str = "en_US"
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
 
