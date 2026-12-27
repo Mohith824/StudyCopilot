@@ -7,12 +7,15 @@ from app.database.exam_repository import ExamRepository
 from app.database.student_repository import StudentRepository
 from app.database.study_plan_repository import StudyPlanRepository
 from app.database.reminder_repository import ReminderRepository, SchedulerJobRepository
+from app.database.student_memory_repository import StudentMemoryRepository
 from app.services.academic_context_service import AcademicContextService
 from app.services.academic_management_service import AcademicManagementService
 from app.services.ai_agent_orchestrator import AgentOrchestrator
 from app.services.exam_management_service import ExamManagementService
 from app.services.study_planning_service import StudyPlanningService
 from app.services.reminder_service import ReminderService
+from app.services.mongo_agent_memory_store import MongoAgentMemoryStore
+from app.services.student_progress_service import StudentProgressService
 from app.config import settings
 
 
@@ -27,7 +30,15 @@ def create_academic_agent(database, classifier, *, memory_store=None) -> AgentOr
     scheduler_jobs = SchedulerJobRepository(database)
     reminder_service = ReminderService(reminder_repo, students, academic_service, exam_service,
                                        StudyPlanRepository(database), scheduler_jobs, config=settings)
-    registry = create_academic_tool_registry(academic_service, exam_service, planner, reminder_service)
+    memory_repository = StudentMemoryRepository(database)
+    if memory_store is None:
+        memory_store = MongoAgentMemoryStore(
+            memory_repository,
+            turn_limit=settings.agent_memory_turn_limit,
+            ttl_seconds=settings.agent_memory_retention_days * 86_400,
+        )
+    progress_service = StudentProgressService(students, academic_service, StudyPlanRepository(database))
+    registry = create_academic_tool_registry(academic_service, exam_service, planner, reminder_service, progress_service)
     return AgentOrchestrator(
         classifier,
         ToolDispatcher(registry),

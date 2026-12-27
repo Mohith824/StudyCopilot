@@ -152,7 +152,7 @@ class ReminderListArgs(AgentSchema):
 
 
 class ProgressArgs(AgentSchema):
-    period: Literal["week", "month", "semester"] = "week"
+    period: Literal["daily", "weekly", "monthly"] = "weekly"
 
 
 class PreferencesUpdateArgs(AgentSchema):
@@ -265,10 +265,31 @@ class ReminderToolOutput(ToolOutput):
 
 
 class ProgressSummary(AgentSchema):
-    completed_tasks: int = Field(ge=0)
-    pending_tasks: int = Field(ge=0)
-    completed_assignments: int = Field(ge=0)
-    total_assignments: int = Field(ge=0)
+    period: Literal["daily", "weekly", "monthly"] = "weekly"
+    period_start: date | None = None
+    period_end: date | None = None
+    timezone: str = "UTC"
+    completed_tasks: int = Field(default=0, ge=0)
+    completed_assignments: int = Field(default=0, ge=0)
+    pending_tasks: int = Field(default=0, ge=0)
+    pending_assignments: int = Field(default=0, ge=0)
+    overdue_tasks: int = Field(default=0, ge=0)
+    overdue_assignments: int = Field(default=0, ge=0)
+    completion_rate_numerator: int = Field(default=0, ge=0)
+    completion_rate_denominator: int = Field(default=0, ge=0)
+    completion_rate_percent: float | None = None
+    planned_study_minutes: int = Field(default=0, ge=0)
+    actual_logged_study_minutes: int | None = None
+    completed_sessions: int = Field(default=0, ge=0)
+    skipped_sessions: int = Field(default=0, ge=0)
+    consistency_active_days: int = Field(default=0, ge=0)
+    consistency_days_in_period: int = Field(default=0, ge=0)
+    current_streak_days: int = Field(default=0, ge=0)
+    longest_streak_days: int = Field(default=0, ge=0)
+    consistency_percent: float | None = Field(default=None, ge=0, le=100)
+    subject_durations: list[dict[str, object]] = Field(default_factory=list, max_length=100)
+    duration_comparisons: list[dict[str, object]] = Field(default_factory=list, max_length=100)
+    data_limitations: list[str] = Field(default_factory=list, max_length=20)
 
 
 class ProgressToolOutput(ToolOutput):
@@ -372,13 +393,14 @@ class PendingAgentOperation(AgentSchema):
 
 
 class AgentConversationMemory(AgentSchema):
-    """Bounded, in-process turn and pending-operation state."""
+    """Bounded, student-scoped turn and pending-operation state."""
 
     student_id: str | None = None
     turns: list[AgentTurn] = Field(default_factory=list, max_length=6)
     pending_operation: PendingAgentOperation | None = None
     last_referenced_task: str | None = None
     updated_at: datetime
+    state_version: int = Field(default=0, ge=0)
 
     @field_validator("updated_at")
     @classmethod

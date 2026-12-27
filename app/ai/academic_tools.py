@@ -13,7 +13,7 @@ from app.schemas.ai_agent import (
 from app.schemas.academic import AcademicRecordCreate, AcademicRecordUpdate, ExamCreate, ExamUpdate
 
 
-def create_academic_tool_registry(academics, exams, study_planner=None, reminder_service=None) -> ToolRegistry:
+def create_academic_tool_registry(academics, exams, study_planner=None, reminder_service=None, progress_service=None) -> ToolRegistry:
     """Build the normal allowlist and replace only implemented Phase 5 tools."""
     from app.schemas.ai_agent import (
         AssignmentCreateArgs,
@@ -151,6 +151,35 @@ def create_academic_tool_registry(academics, exams, study_planner=None, reminder
                                         handler=set_reminder, mutating=True))
         registry.replace(ToolDefinition("view_reminders", ReminderListArgs, ReminderToolOutput,
                                         handler=view_reminders, mutating=False))
+    if progress_service is not None:
+        from app.schemas.ai_agent import ProgressArgs, ProgressSummary, ProgressToolOutput
+
+        async def view_progress(args: ProgressArgs, context):
+            report = await progress_service.report(context.student_id, args.period)
+            data = report.model_dump()
+            summary = ProgressSummary(
+                period=data["period"], period_start=data["period_start"], period_end=data["period_end"],
+                timezone=data["timezone"], completed_tasks=data["completed_tasks"],
+                completed_assignments=data["completed_assignments"], pending_tasks=data["pending_tasks"],
+                pending_assignments=data["pending_assignments"], overdue_tasks=data["overdue_tasks"],
+                overdue_assignments=data["overdue_assignments"],
+                completion_rate_numerator=data["completion_rate_numerator"],
+                completion_rate_denominator=data["completion_rate_denominator"],
+                completion_rate_percent=data["completion_rate_percent"],
+                planned_study_minutes=data["planned_study_minutes"],
+                actual_logged_study_minutes=data["actual_logged_study_minutes"],
+                completed_sessions=data["completed_sessions"], skipped_sessions=data["skipped_sessions"],
+                consistency_active_days=data["consistency_active_days"],
+                consistency_days_in_period=data["consistency_days_in_period"],
+                current_streak_days=data["current_streak_days"], longest_streak_days=data["longest_streak_days"],
+                consistency_percent=data["consistency_percent"], subject_durations=data["subject_durations"],
+                duration_comparisons=data["duration_comparisons"],
+                data_limitations=data["data_limitations"],
+            )
+            return ProgressToolOutput(status="success", message="Recorded academic activity summary.", progress=summary)
+
+        registry.replace(ToolDefinition("view_progress", ProgressArgs, ProgressToolOutput,
+                                        handler=view_progress, mutating=False, timeout_seconds=10))
     if study_planner is not None:
         from app.schemas.ai_agent import StudyPlanGenerateArgs, StudyPlanRescheduleArgs, StudyPlanToolOutput
         from app.schemas.study_plan import StudyPlanPreview

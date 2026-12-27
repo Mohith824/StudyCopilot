@@ -416,7 +416,7 @@ An optional MongoDB smoke run requires an explicitly named database containing `
 python scripts/test_academic_management.py --mongo-test-db studypilot_phase5_test
 ```
 
-The script requires `MONGODB_URI` and exact confirmation `USE NON-PRODUCTION DATABASE studypilot_phase5_test`. Do not select a live database. Existing academic collections and indexes are not dropped or migrated. Soft-deleted records are retained as idempotency tombstones; a retention and purge policy is still needed. The agent's pending confirmation memory is in-process and is not durable across a process restart. The tools are not connected to live WhatsApp processing, and no live Gemini request is used by these tests.
+The script requires `MONGODB_URI` and exact confirmation `USE NON-PRODUCTION DATABASE studypilot_phase5_test`. Do not select a live database. Existing academic collections and indexes are not dropped or migrated. Soft-deleted records are retained as idempotency tombstones; a retention and purge policy is still needed. Agent pending clarification/confirmation state is persisted in the owner-scoped `student_agent_memory` collection. The tools are not connected to live WhatsApp processing, and no live Gemini request is used by these tests.
 
 ## Durable scheduler and reminders (Phases 6A/6B)
 
@@ -461,3 +461,40 @@ python -m pytest -q
 ```
 
 The MongoDB smoke uses at least 15-second connection and server-selection timeouts, one stable owner ID for each synthetic run, and owner-scoped cleanup of only its summary and scheduler records. It does not enqueue an outgoing message or contact WhatsApp.
+
+### Persistent student memory and academic progress (Phases 7A/7B)
+
+Verified internal agent sessions now use MongoDB collections `student_agent_memory` and `student_memory_facts`. Conversation memory contains a bounded set of short assistant response turns, the pending validated operation/clarification, and a previously resolved task reference. It does not retain raw student messages. A unique `(student_id, scope_hash)` index scopes conversation state; a version check prevents stale concurrent writers from replacing newer state. Expiring entries have TTL indexes, and reads also check expiration so MongoDB TTL cleanup delay does not make expired context usable.
+
+Structured facts use `student_memory_facts`. Supported kinds are learning preferences, preferred study duration, subject preferences, difficult subjects, academic goals, relevant context, and pending clarifications. Entries distinguish `explicit_student`, `derived_behavior`, and `authorized_record` provenance and keep a source reference and timestamps. Derived observations require an explicit confidence value and are never inferred automatically by this phase. Repeating the same kind/source reference is idempotent. Corrections use state versions; deletion is scoped to the verified student. Retrieval is bounded by `AGENT_MEMORY_CONTEXT_LIMIT`, first ranks simple lexical matches, then uses recency and stable ID tie-breaking. Retention and capacity are controlled by `AGENT_MEMORY_RETENTION_DAYS`, `AGENT_MEMORY_MAX_ENTRIES`, and `AGENT_MEMORY_TURN_LIMIT`. Only verified identity context supplies the owner ID; memory is not sent to Gemini and cannot grant authorization.
+
+Progress analytics reuse `academic_records` and saved `study_plans` current/history snapshots. Session IDs are deduplicated across plan versions, preferring the current copy. The read-only `view_progress` tool accepts `daily`, `weekly`, or `monthly`, uses the student's IANA timezone, and receives its owner solely from verified dispatcher context. No new public API was added.
+
+Metric formulas:
+
+- **Period boundaries:** daily is the student's current local calendar day; weekly is Monday through Sunday of the current local week; monthly is the first day through the current local date. Timestamp comparisons use local midnight boundaries converted to UTC.
+- **Completed tasks/assignments:** active, non-deleted records whose status is `completed` and whose explicit `completed_at` falls inside the reporting period.
+- **Pending/overdue:** current active non-completed records; overdue means a recorded due date before the student's current local date.
+- **Completion rate:** task and assignment records with a due date inside the reporting period that were completed by the period's end, divided by all active task and assignment records due in that period. It is unavailable when the denominator is zero or a completed denominator record lacks `completed_at`.
+- **Planned minutes:** planned durations of unique sessions scheduled during the period. **Actual logged minutes:** only explicit `actual_completed_minutes` for unique completed sessions with `completed_at` during the period. Unknown actual time remains unavailable.
+- **Completed/skipped sessions:** unique sessions scheduled during the reporting period with the corresponding explicit state.
+- **Subject duration:** planned minutes by subject for period-scheduled sessions and explicit logged actual minutes by subject for period-completed sessions.
+- **Consistency and streaks:** active days are local dates with an explicitly completed session and completion timestamp. Consistency is active days divided by calendar days in the period. Current streak counts backward from today; longest streak uses all retained deduplicated session history. These measure recorded engagement, not subject mastery.
+- **Estimated versus actual:** when a completed session has a source record ID and explicit actual duration, that logged time is shown beside the source task/assignment's estimate. This is recorded study time and does not claim actual task duration or academic outcome.
+
+Missing logs and history are reported as limitations. The service does not infer grades, mastery, completed work, or study time. No adaptive scheduling recommendations are implemented in this checkpoint. Memory facts and progress are not sent to Gemini, and this work does not connect the agent to live WhatsApp processing.
+
+Offline tests and smoke command:
+
+```powershell
+python -m pytest -q
+python scripts/test_student_progress.py --debug
+```
+
+An isolated MongoDB smoke requires a separate database name containing `test`, `dev`, or `sandbox`, different from `MONGODB_DB_NAME`, and both `--confirm` plus exact interactive confirmation. It uses 15-second connection and server-selection timeouts, a stable synthetic owner ID for that database, and cleanup restricted to that marked owner and the smoke operation ID. Never target a live database.
+
+```powershell
+python scripts/test_student_progress.py --mongo-test-db studypilot_phase7_test --confirm --debug
+```
+
+`AGENT_MEMORY_TURN_LIMIT`, `AGENT_MEMORY_RETENTION_DAYS`, `AGENT_MEMORY_MAX_ENTRIES`, and `AGENT_MEMORY_CONTEXT_LIMIT` are optional limits with safe defaults shown in `.env.example`. TTL deletion is asynchronous in MongoDB, so application reads enforce expiration independently. The present internal memory service has no user-facing correction/deletion conversation or HTTP route; its owner-scoped service methods are available for a later authenticated UX. Permanent deletion also requires considering backups and retention obligations.
