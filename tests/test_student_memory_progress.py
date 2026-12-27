@@ -260,6 +260,20 @@ async def test_progress_monthly_boundaries_and_tool_uses_only_verified_context_o
     assert denied.output.status == "denied"
 
 
+@pytest.mark.anyio
+async def test_historical_completion_rate_uses_only_fully_elapsed_local_dates_and_missing_data_is_unknown():
+    rows = {"task": [
+        rec("past-done", "task", due=date(2035, 2, 11), status="completed", completed_at=NOW-timedelta(hours=20)),
+        rec("past-open", "task", due=date(2035, 2, 10), status="pending"),
+        rec("today", "task", due=date(2035, 2, 12), status="pending"),
+    ], "assignment": []}
+    service = StudentProgressService(Students(), Academics(rows), Plans([]), clock=lambda: NOW)
+    rate = await service.historical_completion_rate(str(OWNER), days=30)
+    assert rate == {"numerator": 1, "denominator": 2, "percent": 50.0}
+    rows["task"].append(rec("legacy", "task", due=date(2035, 2, 9), status="completed", completed_at=None))
+    assert await service.historical_completion_rate(str(OWNER), days=30) is None
+
+
 def test_progress_contract_rejects_unknown_period_and_memory_rejects_unproven_derived_fact():
     with pytest.raises(ValidationError): ProgressArgs(period="semester")
     with pytest.raises(ValidationError): StudentMemoryCreate(kind="academic_goal", value="goal", provenance="derived_behavior", source_reference="src")

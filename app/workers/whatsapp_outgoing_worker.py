@@ -27,6 +27,9 @@ from app.services.reminder_service import ReminderService
 from app.services.academic_context_service import AcademicContextService
 from app.services.study_planning_service import StudyPlanningService
 from app.services.academic_summary_service import AcademicSummaryService
+from app.services.academic_learning_factory import create_academic_learning_services
+from app.database.student_memory_repository import StudentMemoryRepository
+from app.database.recommendation_feedback_repository import RecommendationFeedbackRepository
 from app.services.student_identification_service import StudentIdentificationService
 from app.services.whatsapp_messaging_service import WhatsAppMessagingService
 from app.services.whatsapp_outgoing_message_service import WhatsAppOutgoingMessageService
@@ -78,14 +81,19 @@ async def run_database_worker(stop_event: asyncio.Event) -> None:
         await plan_repository.ensure_indexes()
         summary_repository = AcademicSummaryRepository(database)
         await summary_repository.ensure_indexes()
+        await StudentMemoryRepository(database).ensure_indexes()
+        await RecommendationFeedbackRepository(database).ensure_indexes()
         reminder_policy = ReminderService(
             reminder_repository, student_repository, academics, exams, plan_repository,
             SchedulerJobRepository(database), config=settings,
         )
         context_service = AcademicContextService(student_repository, academics, exams)
         planner = StudyPlanningService(plan_repository, context_service)
+        _progress, recommendations, _adaptive, _feedback = create_academic_learning_services(
+            database, student_repository, academics, plan_repository, context_service, planner, config=settings)
         summary_policy = AcademicSummaryService(student_repository, academics, exams, plan_repository, planner,
-            summary_repository, reminder_repository, SchedulerJobRepository(database), config=settings)
+            summary_repository, reminder_repository, SchedulerJobRepository(database), config=settings,
+            recommendations=recommendations)
         worker_id = f"{socket.gethostname()}-{uuid4().hex[:12]}"
         identification = StudentIdentificationService(student_repository, identity_repository)
         service = WhatsAppOutgoingMessageService(

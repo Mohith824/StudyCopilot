@@ -21,6 +21,9 @@ from app.services.reminder_service import ReminderService
 from app.services.academic_context_service import AcademicContextService
 from app.services.study_planning_service import StudyPlanningService
 from app.services.academic_summary_service import AcademicSummaryService
+from app.services.academic_learning_factory import create_academic_learning_services
+from app.database.recommendation_feedback_repository import RecommendationFeedbackRepository
+from app.database.student_memory_repository import StudentMemoryRepository
 from app.database.whatsapp_outgoing_message_repository import WhatsAppOutgoingMessageRepository, WhatsAppRecipientPreferenceRepository
 from app.database.whatsapp_student_identity_repository import WhatsAppStudentIdentityRepository
 
@@ -47,8 +50,10 @@ class SchedulerWorker:
                                                 config=config, clock=self.clock)
         context = AcademicContextService(self.students, academics, exams)
         planner = StudyPlanningService(self.plans, context, clock=self.clock)
+        _progress, recommendations, _adaptive, _feedback = create_academic_learning_services(
+            database, self.students, academics, self.plans, context, planner, config=config, clock=self.clock)
         self.summary_service = AcademicSummaryService(self.students, academics, exams, self.plans, planner,
-            self.summaries, self.reminders, self.jobs, config=config, clock=self.clock)
+            self.summaries, self.reminders, self.jobs, config=config, recommendations=recommendations, clock=self.clock)
         self.worker_id = worker_id
         self._student_cursor = None
 
@@ -63,6 +68,8 @@ class SchedulerWorker:
         await self.outbox.ensure_indexes()
         await self.identity_links.ensure_indexes()
         await self.recipient_preferences.ensure_indexes()
+        await StudentMemoryRepository(self.database).ensure_indexes()
+        await RecommendationFeedbackRepository(self.database).ensure_indexes()
 
     async def process_once(self):
         # Reconciliation is durable/idempotent, so a restart can rebuild missing

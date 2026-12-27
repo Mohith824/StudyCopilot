@@ -15,7 +15,7 @@ from app.services.exam_management_service import ExamManagementService
 from app.services.study_planning_service import StudyPlanningService
 from app.services.reminder_service import ReminderService
 from app.services.mongo_agent_memory_store import MongoAgentMemoryStore
-from app.services.student_progress_service import StudentProgressService
+from app.services.academic_learning_factory import create_academic_learning_services
 from app.config import settings
 
 
@@ -37,11 +37,15 @@ def create_academic_agent(database, classifier, *, memory_store=None) -> AgentOr
             turn_limit=settings.agent_memory_turn_limit,
             ttl_seconds=settings.agent_memory_retention_days * 86_400,
         )
-    progress_service = StudentProgressService(students, academic_service, StudyPlanRepository(database))
-    registry = create_academic_tool_registry(academic_service, exam_service, planner, reminder_service, progress_service)
-    return AgentOrchestrator(
+    progress_service, recommendation_service, adaptive_planner, _feedback_repo = create_academic_learning_services(
+        database, students, academic_service, StudyPlanRepository(database), context_service, planner, config=settings)
+    registry = create_academic_tool_registry(academic_service, exam_service, planner, reminder_service,
+                                             progress_service, adaptive_planner)
+    agent = AgentOrchestrator(
         classifier,
         ToolDispatcher(registry),
         context_provider=context_service,
         memory_store=memory_store,
     )
+    agent.recommendation_service = recommendation_service
+    return agent

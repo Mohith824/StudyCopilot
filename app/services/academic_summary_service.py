@@ -24,7 +24,7 @@ from app.services.reminder_service import _within_notification_hours
 
 class AcademicSummaryService:
     def __init__(self, students, academics, exams, plans, planner, summaries, reminder_preferences,
-                 scheduler_jobs, *, config, clock=None):
+                 scheduler_jobs, *, config, recommendations=None, clock=None):
         self.students = students
         self.academics = academics
         self.exams = exams
@@ -34,6 +34,7 @@ class AcademicSummaryService:
         self.reminder_preferences = reminder_preferences
         self.scheduler_jobs = scheduler_jobs
         self.config = config
+        self.recommendations = recommendations
         self.clock = clock or (lambda: datetime.now(timezone.utc))
 
     async def daily_briefing(self, student_id: str, local_day: date | None = None) -> DailyAcademicBriefing:
@@ -66,11 +67,14 @@ class AcademicSummaryService:
 
         priorities = [AcademicPriority.model_validate(row) for row in
                       (await self.planner.ranked_priorities(student_id, day))[:5]]
+        recommendations = (await self.recommendations.generate(student_id, period="daily")
+                           if self.recommendations is not None else [])
         briefing = DailyAcademicBriefing(
             student_id=student_id, local_date=day, timezone=context.timezone, generated_at=now,
             confirmed_daily_plan_exists=confirmed_daily is not None, due_today=today,
             approaching_deadlines=approaching, overdue_work=overdue, upcoming_exams=exams,
             sessions_today=sessions, proposed_sessions=proposed, priorities=priorities,
+            recommendations=recommendations,
             content="Pending summary formatting", source_digest="0" * 64,
         )
         content = format_daily_briefing(briefing)
@@ -138,6 +142,8 @@ class AcademicSummaryService:
                           and upcoming_from <= item.due_date <= upcoming_to]
         priorities = [AcademicPriority.model_validate(row) for row in
                       (await self.planner.ranked_priorities(student_id, local_today))[:5]]
+        recommendations = (await self.recommendations.generate(student_id, period="weekly")
+                           if self.recommendations is not None else [])
         summary = WeeklyAcademicSummary(
             student_id=student_id, period_start=start, period_end=end, timezone=str(zone), generated_at=now,
             tasks_completed_during_period=sum(1 for row in completed_period if row.record_type == "task"),
@@ -152,10 +158,11 @@ class AcademicSummaryService:
             completion_rate_numerator=numerator, completion_rate_denominator=denominator,
             completion_rate_percent=rate, completion_rate_data_complete=rate_known,
             upcoming_deadlines=upcoming_deadlines, upcoming_exams=upcoming_exams,
-            priorities=priorities, content="Pending summary formatting", source_digest="0" * 64,
+            priorities=priorities, recommendations=recommendations,
+            content="Pending summary formatting", source_digest="0" * 64,
         )
         content = format_weekly_summary(summary)
-        digest = _digest(summary.model_dump(mode="json", exclude={"generated_at", "content", "source_digest"}))
+        digest = _summary_source_digest(summary)
         return summary.model_copy(update={"content": content, "source_digest": digest})
 
     async def set_preferences(self, student_id: str, preferences: AcademicSummaryPreferences):
@@ -371,6 +378,9 @@ def format_daily_briefing(report: DailyAcademicBriefing) -> str:
             for s in report.proposed_sessions[:8]))
     if report.priorities:
         lines.append("Priority: " + "; ".join(f"{p.title} — {p.explanation}" for p in report.priorities[:3]))
+    if report.recommendations:
+        lines.append("Recommendations (suggestions only): " + "; ".join(
+            item.suggested_action for item in report.recommendations[:3]))
     if len(lines) == 1:
         lines.append("No academic commitments are due or scheduled today. Enjoy the clear time, or review a subject when convenient.")
     return "\n".join(lines)[:3500]
@@ -404,6 +414,9 @@ def format_weekly_summary(report: WeeklyAcademicSummary) -> str:
         lines.append("Upcoming exams: " + "; ".join(_brief_item(x) for x in report.upcoming_exams[:6]))
     if report.priorities:
         lines.append("Suggested next steps: " + "; ".join(f"{p.title} — {p.explanation}" for p in report.priorities[:3]))
+    if report.recommendations:
+        lines.append("Recommendations (not confirmed actions): " + "; ".join(
+            item.suggested_action for item in report.recommendations[:3]))
     if report.tasks_completed_during_period == 0 and report.assignments_completed_during_period == 0 and report.planned_study_minutes == 0 and not report.upcoming_deadlines and not report.upcoming_exams:
         lines.append("There were no recorded academic activities or upcoming deadlines in this summary.")
     return "\n".join(lines)[:3500]
@@ -452,4 +465,16 @@ def _daily_source_digest(report: DailyAcademicBriefing) -> str:
     # never persisted. Hash its validated schedule values, not those IDs.
     for proposed in payload.get("proposed_sessions", []):
         proposed.pop("session_id", None)
+    _remove_recommendation_timestamps(payload)
     return _digest(payload)
+
+
+def _summary_source_digest(report: WeeklyAcademicSummary) -> str:
+    payload = report.model_dump(mode="json", exclude={"generated_at", "content", "source_digest"})
+    _remove_recommendation_timestamps(payload)
+    return _digest(payload)
+
+
+def _remove_recommendation_timestamps(payload):
+    for recommendation in payload.get("recommendations", []):
+        recommendation.pop("generated_at", None)

@@ -3,6 +3,7 @@
 from datetime import date, datetime, timezone
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing import Literal
+from app.schemas.adaptive_learning import AcademicRecommendation
 
 
 class ProgressSchema(BaseModel):
@@ -51,6 +52,7 @@ class StudentProgressReport(ProgressSchema):
     longest_streak_days: int = Field(ge=0)
     duration_comparisons: list[DurationComparison] = Field(default_factory=list, max_length=100)
     data_limitations: list[str] = Field(default_factory=list, max_length=20)
+    recommendations: list[AcademicRecommendation] = Field(default_factory=list, max_length=10)
 
     @field_validator("generated_at")
     @classmethod

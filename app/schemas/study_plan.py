@@ -4,6 +4,7 @@ from datetime import date, datetime, timezone
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from app.schemas.adaptive_learning import AdaptiveAdjustment, AcademicRecommendation
 
 
 class StudyPlanSchema(BaseModel):
@@ -55,6 +56,9 @@ class StudyPlanSnapshot(StudyPlanSchema):
     source_digest: str = Field(min_length=1, max_length=64)
     operation_id: str | None = Field(default=None, max_length=128)
     operation_digest: str | None = Field(default=None, max_length=64)
+    adaptive_mode: Literal["baseline", "adapted"] = "baseline"
+    adaptive_adjustments: list[AdaptiveAdjustment] = Field(default_factory=list, max_length=100)
+    recommendations: list[AcademicRecommendation] = Field(default_factory=list, max_length=20)
 
     @field_validator("generated_at")
     @classmethod

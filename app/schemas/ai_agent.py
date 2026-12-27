@@ -5,6 +5,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from app.schemas.adaptive_learning import AdaptiveAdjustment, AcademicRecommendation
 
 
 class AgentSchema(BaseModel):
@@ -243,6 +244,9 @@ class StudyPlanToolOutput(ToolOutput):
     period: Literal["daily", "weekly"] | None = None
     unscheduled: list[dict[str, object]] = Field(default_factory=list, max_length=300)
     preview: bool = False
+    adaptive_mode: Literal["baseline", "adapted"] = "baseline"
+    adaptive_adjustments: list[AdaptiveAdjustment] = Field(default_factory=list, max_length=100)
+    recommendations: list[AcademicRecommendation] = Field(default_factory=list, max_length=10)
 
 
 class ReminderRecord(AgentSchema):
@@ -290,6 +294,7 @@ class ProgressSummary(AgentSchema):
     subject_durations: list[dict[str, object]] = Field(default_factory=list, max_length=100)
     duration_comparisons: list[dict[str, object]] = Field(default_factory=list, max_length=100)
     data_limitations: list[str] = Field(default_factory=list, max_length=20)
+    recommendations: list[AcademicRecommendation] = Field(default_factory=list, max_length=10)
 
 
 class ProgressToolOutput(ToolOutput):

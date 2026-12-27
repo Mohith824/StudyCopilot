@@ -16,6 +16,7 @@ from app.schemas.ai_agent import StudentAgentContext, StudyPreferences
 from app.schemas.study_plan import PlannedSession
 from app.schemas.whatsapp_outgoing_message import WhatsAppOutgoingMessage
 from app.services.academic_summary_service import AcademicSummaryService
+from app.services.academic_summary_service import _daily_source_digest, _summary_source_digest
 from app.services.whatsapp_outgoing_message_service import _inside_delivery_window
 
 
@@ -112,10 +113,36 @@ class Planner:
         return SimpleNamespace(plan=SimpleNamespace(sessions=[proposed]))
 
 
-def service(*, rows=None, exams=None, docs=None, daily=None, prefs=None, daily_minutes=90, summaries=None, jobs=None):
+def service(*, rows=None, exams=None, docs=None, daily=None, prefs=None, daily_minutes=90, summaries=None, jobs=None,
+            recommendations=None):
     return AcademicSummaryService(Students(), Academics(rows), Exams(exams), Plans(docs, daily), Planner(daily_minutes),
         summaries or SummaryRepo(), prefs or ReminderPreferences(), jobs or Jobs(), config=Settings(_env_file=None),
+        recommendations=recommendations,
         clock=lambda: NOW)
+
+
+@pytest.mark.anyio
+async def test_daily_and_weekly_summaries_include_suggestions_as_unconfirmed_recommendations():
+    from app.schemas.adaptive_learning import AcademicRecommendation, RecommendationEvidence
+    class Recommendations:
+        async def generate(self, _student, *, period):
+            return [AcademicRecommendation(recommendation_id=f"rec-{period}", recommendation_type="upcoming_commitment",
+                suggested_action="Review a synthetic deadline.", explanation="A recorded deadline is approaching.",
+                evidence=[RecommendationEvidence(source_type="academic_record", reference="source-1", detail="Recorded due date.")],
+                academic_record_references=["source-1"], generated_at=NOW, urgency_score=70, relevance_score=70, evidence_score=80)]
+    svc = service(recommendations=Recommendations())
+    daily = await svc.daily_briefing(str(OWNER))
+    weekly = await svc.weekly_summary(str(OWNER), date(2035, 2, 5))
+    assert daily.recommendations[0].recommendation_id == "rec-daily"
+    assert "Recommendations (suggestions only)" in daily.content
+    assert weekly.recommendations[0].recommendation_id == "rec-weekly"
+    assert "not confirmed actions" in weekly.content
+    later_daily = daily.model_copy(update={"recommendations": [daily.recommendations[0].model_copy(
+        update={"generated_at": NOW + timedelta(seconds=15)})]})
+    later_weekly = weekly.model_copy(update={"recommendations": [weekly.recommendations[0].model_copy(
+        update={"generated_at": NOW + timedelta(seconds=15)})]})
+    assert _daily_source_digest(later_daily) == daily.source_digest
+    assert _summary_source_digest(later_weekly) == weekly.source_digest
 
 
 @pytest.mark.anyio

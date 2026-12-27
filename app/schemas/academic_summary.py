@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from bson import ObjectId
 
 from app.schemas.study_plan import PlannedSession
+from app.schemas.adaptive_learning import AcademicRecommendation
 
 
 class SummarySchema(BaseModel):
@@ -101,6 +102,7 @@ class DailyAcademicBriefing(SummarySchema):
     sessions_today: list[BriefingSession] = Field(default_factory=list, max_length=300)
     proposed_sessions: list[PlannedSession] = Field(default_factory=list, max_length=100)
     priorities: list[AcademicPriority] = Field(default_factory=list, max_length=10)
+    recommendations: list[AcademicRecommendation] = Field(default_factory=list, max_length=10)
     content: str = Field(min_length=1, max_length=3500)
     source_digest: str = Field(min_length=64, max_length=64)
 
@@ -144,6 +146,7 @@ class WeeklyAcademicSummary(SummarySchema):
     upcoming_deadlines: list[SummaryAcademicItem] = Field(default_factory=list, max_length=200)
     upcoming_exams: list[SummaryAcademicItem] = Field(default_factory=list, max_length=100)
     priorities: list[AcademicPriority] = Field(default_factory=list, max_length=10)
+    recommendations: list[AcademicRecommendation] = Field(default_factory=list, max_length=10)
     content: str = Field(min_length=1, max_length=3500)
     source_digest: str = Field(min_length=64, max_length=64)
 

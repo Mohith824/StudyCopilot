@@ -13,7 +13,8 @@ from app.schemas.ai_agent import (
 from app.schemas.academic import AcademicRecordCreate, AcademicRecordUpdate, ExamCreate, ExamUpdate
 
 
-def create_academic_tool_registry(academics, exams, study_planner=None, reminder_service=None, progress_service=None) -> ToolRegistry:
+def create_academic_tool_registry(academics, exams, study_planner=None, reminder_service=None, progress_service=None,
+                                  adaptive_planner=None) -> ToolRegistry:
     """Build the normal allowlist and replace only implemented Phase 5 tools."""
     from app.schemas.ai_agent import (
         AssignmentCreateArgs,
@@ -174,22 +175,23 @@ def create_academic_tool_registry(academics, exams, study_planner=None, reminder
                 current_streak_days=data["current_streak_days"], longest_streak_days=data["longest_streak_days"],
                 consistency_percent=data["consistency_percent"], subject_durations=data["subject_durations"],
                 duration_comparisons=data["duration_comparisons"],
-                data_limitations=data["data_limitations"],
+                data_limitations=data["data_limitations"], recommendations=data["recommendations"],
             )
             return ProgressToolOutput(status="success", message="Recorded academic activity summary.", progress=summary)
 
         registry.replace(ToolDefinition("view_progress", ProgressArgs, ProgressToolOutput,
                                         handler=view_progress, mutating=False, timeout_seconds=10))
-    if study_planner is not None:
+    if study_planner is not None or adaptive_planner is not None:
+        planner_service = adaptive_planner or study_planner
         from app.schemas.ai_agent import StudyPlanGenerateArgs, StudyPlanRescheduleArgs, StudyPlanToolOutput
         from app.schemas.study_plan import StudyPlanPreview
 
         async def _preview(args, context, *, period):
-            student = await study_planner._context(context.student_id)
+            student = await planner_service.planner._context(context.student_id) if adaptive_planner is not None else await planner_service._context(context.student_id)
             available = args.available_minutes
             subjects = args.subjects if hasattr(args, "subjects") else student.subjects
             preferences = args.preferences if hasattr(args, "preferences") else student.study_preferences.model_dump(exclude_none=True)
-            preview = await study_planner.preview(
+            preview = await planner_service.preview(
                 context.student_id, period=period, start_date=args.study_date,
                 available_minutes=available, subjects=subjects, preferences=preferences,
                 priority_overrides=args.priority_overrides,
@@ -204,7 +206,7 @@ def create_academic_tool_registry(academics, exams, study_planner=None, reminder
             if not context.confirmation_payload or "preview" not in context.confirmation_payload:
                 return StudyPlanToolOutput(status="denied", message="A reviewed plan preview is required.")
             preview = StudyPlanPreview.model_validate(context.confirmation_payload["preview"])
-            saved = await study_planner.save_preview(context.student_id, preview, context.request_id)
+            saved = await planner_service.save_preview(context.student_id, preview, context.request_id)
             return _plan_output(saved, preview=False)
 
         async def preview_reschedule(args, context):
@@ -232,6 +234,8 @@ def _plan_output(plan, *, preview: bool):
                   for session in plan.sessions],
         plan_id=plan.plan_id, plan_version=plan.plan_version, period=plan.period,
         unscheduled=[item.model_dump(mode="json") for item in plan.unscheduled_work], preview=preview,
+        adaptive_mode=plan.adaptive_mode, adaptive_adjustments=plan.adaptive_adjustments,
+        recommendations=plan.recommendations,
     )
 
 

@@ -8,11 +8,12 @@ from app.schemas.student_progress import DurationComparison, StudentProgressRepo
 
 
 class StudentProgressService:
-    def __init__(self, students, academics, plans, *, clock=None):
+    def __init__(self, students, academics, plans, *, recommendations=None, clock=None):
         self.repository = StudentProgressRepository(students, academics, plans)
+        self.recommendations = recommendations
         self.clock = clock or (lambda: datetime.now(timezone.utc))
 
-    async def report(self, student_id: str, period: str = "weekly") -> StudentProgressReport:
+    async def report(self, student_id: str, period: str = "weekly", *, include_recommendations: bool = True) -> StudentProgressReport:
         if period not in {"daily", "weekly", "monthly"}:
             raise ValueError("period must be daily, weekly, or monthly")
         student, tasks, assignments, plan_docs = await self.repository.load(student_id)
@@ -79,6 +80,8 @@ class StudentProgressService:
             limitations.append("No completed sessions in this period have an explicitly recorded actual duration.")
         if not activity_dates:
             limitations.append("No completed-session history is available to establish a study streak.")
+        recommendations = (await self.recommendations.generate(student_id, period=period)
+                           if include_recommendations and self.recommendations is not None else [])
 
         return StudentProgressReport(
             period=period, period_start=start, period_end=end, timezone=zone_name, generated_at=now,
@@ -95,8 +98,26 @@ class StudentProgressService:
             consistency_days_in_period=(end - start).days + 1,
             consistency_percent=round(100 * active_days / ((end - start).days + 1), 1),
             current_streak_days=streaks[0], longest_streak_days=streaks[1],
-            duration_comparisons=comparisons, data_limitations=limitations,
+            duration_comparisons=comparisons, data_limitations=limitations, recommendations=recommendations,
         )
+
+    async def historical_completion_rate(self, student_id: str, *, days: int = 30):
+        """Return due-item completion for fully elapsed local dates only."""
+        if not 1 <= days <= 3650:
+            raise ValueError("completion observation window is invalid")
+        student, tasks, assignments, _plans = await self.repository.load(student_id)
+        zone = ZoneInfo(student.get("timezone", "Asia/Kolkata"))
+        today = self.clock().astimezone(zone).date()
+        start = today - timedelta(days=days)
+        rows = [row for row in [*tasks, *assignments] if not row.is_deleted and row.due_date
+                and start <= row.due_date < today]
+        denominator = len(rows)
+        if denominator == 0 or any(row.status == "completed" and row.completed_at is None for row in rows):
+            return None
+        end_utc = datetime.combine(today, time.min, zone).astimezone(timezone.utc)
+        numerator = sum(1 for row in rows if row.status == "completed" and row.completed_at and row.completed_at < end_utc)
+        return {"numerator": numerator, "denominator": denominator,
+                "percent": round(100 * numerator / denominator, 1)}
 
 
 def _period_bounds(period: str, today: date):
@@ -104,7 +125,7 @@ def _period_bounds(period: str, today: date):
         return today, today
     if period == "weekly":
         start = today - timedelta(days=today.weekday())
-        return start, start + timedelta(days=6)
+        return start, today
     start = today.replace(day=1)
     return start, today
 

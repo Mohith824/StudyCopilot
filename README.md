@@ -472,7 +472,7 @@ Progress analytics reuse `academic_records` and saved `study_plans` current/hist
 
 Metric formulas:
 
-- **Period boundaries:** daily is the student's current local calendar day; weekly is Monday through Sunday of the current local week; monthly is the first day through the current local date. Timestamp comparisons use local midnight boundaries converted to UTC.
+- **Period boundaries:** daily is the student's current local calendar day; weekly is Monday through the current local date (week-to-date); monthly is the first day through the current local date. Timestamp comparisons use local midnight boundaries converted to UTC.
 - **Completed tasks/assignments:** active, non-deleted records whose status is `completed` and whose explicit `completed_at` falls inside the reporting period.
 - **Pending/overdue:** current active non-completed records; overdue means a recorded due date before the student's current local date.
 - **Completion rate:** task and assignment records with a due date inside the reporting period that were completed by the period's end, divided by all active task and assignment records due in that period. It is unavailable when the denominator is zero or a completed denominator record lacks `completed_at`.
@@ -482,7 +482,7 @@ Metric formulas:
 - **Consistency and streaks:** active days are local dates with an explicitly completed session and completion timestamp. Consistency is active days divided by calendar days in the period. Current streak counts backward from today; longest streak uses all retained deduplicated session history. These measure recorded engagement, not subject mastery.
 - **Estimated versus actual:** when a completed session has a source record ID and explicit actual duration, that logged time is shown beside the source task/assignment's estimate. This is recorded study time and does not claim actual task duration or academic outcome.
 
-Missing logs and history are reported as limitations. The service does not infer grades, mastery, completed work, or study time. No adaptive scheduling recommendations are implemented in this checkpoint. Memory facts and progress are not sent to Gemini, and this work does not connect the agent to live WhatsApp processing.
+Missing logs and history are reported as limitations. The service does not infer grades, mastery, completed work, or study time. Memory facts and progress are not sent to Gemini, and this work does not connect the agent to live WhatsApp processing.
 
 Offline tests and smoke command:
 
@@ -498,3 +498,30 @@ python scripts/test_student_progress.py --mongo-test-db studypilot_phase7_test -
 ```
 
 `AGENT_MEMORY_TURN_LIMIT`, `AGENT_MEMORY_RETENTION_DAYS`, `AGENT_MEMORY_MAX_ENTRIES`, and `AGENT_MEMORY_CONTEXT_LIMIT` are optional limits with safe defaults shown in `.env.example`. TTL deletion is asynchronous in MongoDB, so application reads enforce expiration independently. The present internal memory service has no user-facing correction/deletion conversation or HTTP route; its owner-scoped service methods are available for a later authenticated UX. Permanent deletion also requires considering backups and retention obligations.
+
+### Adaptive scheduling and academic recommendations (Phases 7C/7D)
+
+Adaptive previews wrap the deterministic Phase 5 planner. The ordinary constraints, source freshness digest, owner scope, plan version checks, session history, and explicit confirmation remain in the planner and save path. Adaptive results are proposals embedded in the preview; they never replace a confirmed plan before the existing confirmation succeeds.
+
+`AdaptiveSchedulingService` reads deduplicated current/history sessions within `ADAPTIVE_OBSERVATION_WINDOW_DAYS` (default 90). Only explicitly completed sessions with both planned duration and logged actual duration contribute to duration calibration. The recency weight for an observation aged `d` days is `exp(-ln(2) * d / ADAPTIVE_HALF_LIFE_DAYS)`. The weighted mean of `actual_minutes / planned_minutes` is used only when there are at least `ADAPTIVE_MIN_SESSION_SAMPLES` unique observations (default 3). That ratio is clamped to `1 ± ADAPTIVE_MAX_ADJUSTMENT_PERCENT` (default 20%). Insufficient samples leave the original planner settings unchanged.
+
+The bounded ratio adjusts the planner's session block and, when the ratio is below 1, reduces the proposal's target minutes; user supplied availability remains a hard ceiling. Per-subject estimates are adjusted only when that subject meets the same minimum sample count, and only inside the preview—the academic source records are not changed. Explicit preferred-session duration is honored within the same adjustment bound and 20–90 minute planner range. Explicit student-declared difficult subjects and subject preferences feed the existing deterministic high-priority input. Skipped sessions are available to recommendations as unfinished work but do not count as completed-duration evidence. Missing logs contribute no negative evidence. No adjustment claims mastery or ability.
+
+`AcademicRecommendationService` creates structured, timestamped suggestions from active academic records, deduplicated plan sessions, progress metrics, and explicit student memory. It covers due assignments/exams, upcoming commitments, recorded consistency, explicitly declared difficult subjects, skipped/past pending sessions, and sufficiently sampled due-item completion data from fully elapsed dates in the configured observation window. A low completion rate is described only as a recorded workload pattern. It is never treated as proof of poor ability. Recommendation rank is `0.50 × urgency + 0.30 × relevance + 0.20 × evidence strength`, with deterministic ID tie-breaking. Stable owner-scoped recommendation IDs and accepted/dismissed/corrected feedback prevent the same suggestion from being repeated after feedback. Feedback is persisted in `student_recommendation_feedback` under a unique `(student_id, recommendation_id)` index and updates use an expected state version. Feedback methods require verified identity and validate that the recommendation is currently available to that student.
+
+Recommendations are included in adaptive plan previews, `view_progress`, daily briefings, and weekly summaries. They are labelled as suggestions, not completed actions. The existing `AgentOrchestrator` exposes the validated internal recommendation service for accept/dismiss/correct handling; no new public route or intent was added. Calculations and ranking are deterministic and independent of Gemini. Student IDs are supplied by verified application context, not generated by a model. Student memory and WhatsApp content are not sent to Gemini, and the live WhatsApp worker remains disconnected from AI orchestration.
+
+Adaptive controls in `.env.example` are `ADAPTIVE_OBSERVATION_WINDOW_DAYS`, `ADAPTIVE_HALF_LIFE_DAYS`, `ADAPTIVE_MIN_SESSION_SAMPLES`, `ADAPTIVE_MIN_COMPLETION_SAMPLES`, `ADAPTIVE_MAX_ADJUSTMENT_PERCENT`, and `ACADEMIC_RECOMMENDATION_LIMIT`.
+
+```powershell
+python -m pytest -q
+python scripts/test_adaptive_learning.py --debug
+```
+
+The optional Mongo smoke requires an isolated database name containing `test`, `dev`, or `sandbox`, different from `MONGODB_DB_NAME`, plus `--confirm` and exact interactive confirmation. It uses 15-second connection and server-selection timeouts, a stable database-derived synthetic owner ID, and owner-scoped cleanup of only the marked fixture's memory, feedback, academic, plan, and student documents. It does not contact WhatsApp or an LLM.
+
+```powershell
+python scripts/test_adaptive_learning.py --mongo-test-db studypilot_phase7d_test --confirm --debug
+```
+
+Recommendations currently have no conversational feedback commands or user-facing API; the validated internal feedback service is ready for an authenticated interface. Current recommendation ranking uses fixed documented weights and does not learn model parameters. Duration calibration depends on explicitly logged completed-session durations; with limited or missing history, the original deterministic schedule is used.

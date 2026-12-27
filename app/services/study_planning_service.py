@@ -40,12 +40,17 @@ class StudyPlanningService:
 
     async def preview(self, student_id: str, *, period: str, start_date: date,
                       available_minutes: int, subjects: list[str], preferences: dict[str, str],
-                      priority_overrides: dict[str, str] | None = None) -> StudyPlanPreview:
+                      priority_overrides: dict[str, str] | None = None,
+                      adaptive_session_block_minutes: int | None = None,
+                      adaptive_workload_adjustments: dict[str, int] | None = None) -> StudyPlanPreview:
         context = await self._context(student_id)
         if period not in {"daily", "weekly"} or available_minutes < 1 or available_minutes > 1440:
             raise ValueError("invalid planning window")
         if not subjects or any(s not in context.subjects for s in subjects):
             raise ValueError("subjects must come from authorized student context")
+        block_minutes = adaptive_session_block_minutes or self.session_block_minutes
+        if not 20 <= block_minutes <= 90:
+            raise ValueError("adaptive session block must be between 20 and 90 minutes")
         zone = ZoneInfo(context.timezone)
         now = self.clock()
         if now.tzinfo is None or now.utcoffset() is None:
@@ -66,6 +71,12 @@ class StudyPlanningService:
                 raise ValueError("priority override must identify one authorized academic record")
         items = self._work_items(context, set(subjects), start_date, window_days, today_local, overrides)
         raw_source_items = [dict(item) for item in items]
+        for item in items:
+            adjusted = (adaptive_workload_adjustments or {}).get(item["source_id"])
+            if adjusted is not None:
+                if not isinstance(adjusted, int) or isinstance(adjusted, bool) or not 1 <= adjusted <= 100_000:
+                    raise ValueError("adaptive workload estimate is invalid")
+                item["minutes"] = adjusted
         if existing:
             completed_minutes: dict[str, int] = {}
             for session in existing.get("current", {}).get("sessions", []):
@@ -103,7 +114,7 @@ class StudyPlanningService:
                 day_remaining = max(0, available_minutes - day_used)
                 while remaining > 0 and day_remaining > 0 and cursor < end:
                     room = int((end - cursor).total_seconds() // 60)
-                    chunk = min(remaining, self.session_block_minutes, room, day_remaining)
+                    chunk = min(remaining, block_minutes, room, day_remaining)
                     if chunk <= 0:
                         break
                     generated.append(PlannedSession(

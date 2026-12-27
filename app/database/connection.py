@@ -20,6 +20,7 @@ from app.database.study_plan_repository import StudyPlanRepository
 from app.database.reminder_repository import ReminderRepository, SchedulerJobRepository
 from app.database.academic_summary_repository import AcademicSummaryRepository
 from app.database.student_memory_repository import StudentMemoryRepository
+from app.database.recommendation_feedback_repository import RecommendationFeedbackRepository
 from app.database.whatsapp_outgoing_message_repository import (
     WhatsAppOutgoingMessageRepository,
     WhatsAppRecipientPreferenceRepository,
@@ -64,6 +65,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 await SchedulerJobRepository(app.state.database).ensure_indexes()
                 await AcademicSummaryRepository(app.state.database).ensure_indexes()
                 await StudentMemoryRepository(app.state.database).ensure_indexes()
+                await RecommendationFeedbackRepository(app.state.database).ensure_indexes()
             await WhatsAppIncomingMessageRepository(app.state.database).ensure_indexes()
             await WhatsAppStudentIdentityRepository(app.state.database).ensure_indexes()
             await WhatsAppConversationRepository(app.state.database).ensure_indexes()
