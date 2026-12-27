@@ -30,7 +30,7 @@ def build_intent_prompt(
         (
             "greeting", "help", "academic_question", "create_task", "list_tasks",
             "update_task", "complete_task", "delete_task", "add_assignment",
-            "view_assignments", "add_exam", "view_exams", "generate_study_plan",
+            "view_assignments", "update_assignment", "add_exam", "view_exams", "update_exam", "delete_exam", "generate_study_plan",
             "reschedule_study_plan", "set_reminder", "view_reminders", "view_progress",
             "update_study_preferences", "clarification_required", "out_of_scope", "unknown",
         )
@@ -54,12 +54,19 @@ def build_intent_prompt(
         "does not determine the intent; when neither recording nor retrieval is clear, use "
         "clarification_required rather than guessing. Preserve any stated exam name, subject, "
         "and date for add_exam. Do not create an exam just because the user asks a question "
-        "about existing exams. "
+        "about existing exams. Use update_exam or delete_exam only when the user clearly "
+        "requests a change to or removal of a specific already-recorded exam; resolve the "
+        "exam against authorized context and clarify if more than one matches. For viewing, "
+        "preserve whether the user asks for upcoming, past, or all exams. "
         "Recognize explicit academic subject abbreviations such as AI, ML, CV, and NLP. "
+        "For task and assignment lists, preserve requested status (pending, in progress, "
+        "completed, open, or all) and stated deadline filters. "
         "Preserve an abbreviation when no authorized student context is supplied; when "
         "context is supplied, use it only to resolve a unique matching course. Do not "
         "invent or expand an ambiguous subject. For assignments, preserve the stated subject "
         "and resolved due date. Assignment and exam dates may be date-only; never invent "
+        "Use update_assignment only to change an existing assignment, resolving its name "
+        "against authorized context; do not treat an update as creating a second assignment. "
         "an exam time, and leave exam_time null when none was stated. Exact reminder times "
         "are required for a reminder action. For a study plan, preserve stated availability and date; subjects may be loaded "
         "later from authorized student context, so do not invent subjects or ask the user "

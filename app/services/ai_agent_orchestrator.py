@@ -156,6 +156,12 @@ class AgentOrchestrator:
             await self._remember(identity, memory, response, now)
             return response
 
+        if not identity.verified or not identity.student_id:
+            return self._response(
+                "unauthorized",
+                "A verified student identity is required for academic records and actions.",
+            )
+
         context: StudentAgentContext | None = None
         if identity.verified:
             if self.context_provider is not None:
@@ -326,6 +332,7 @@ class AgentOrchestrator:
                 arguments=validated.model_dump(mode="json"),
                 student_id=identity.student_id,
                 confirmation_id=confirmation_id,
+                operation_id=confirmation_id,
                 expires_at=grant.expires_at,
             )
             response = AgentResponse(
@@ -392,8 +399,11 @@ class AgentOrchestrator:
         )
         memory.pending_operation = None
         response = await self._execute(
-            pending.tool_name, validated.model_dump(mode="json"), identity, grant, now, None
+            pending.tool_name, validated.model_dump(mode="json"), identity, grant, now, None,
+            operation_id=pending.operation_id or pending.confirmation_id,
         )
+        if response.status == "error":
+            memory.pending_operation = pending
         if response.tool_status == "success" and pending.arguments.get("reference"):
             memory.last_referenced_task = str(pending.arguments["reference"])
         return response
@@ -406,13 +416,15 @@ class AgentOrchestrator:
         grant: ToolConfirmationGrant | None,
         now: datetime,
         intent: AcademicIntent | None,
+        *,
+        operation_id: str | None = None,
     ) -> AgentResponse:
         try:
             result = await self.dispatcher.dispatch(
                 tool_name, arguments,
                 execution_context=ToolExecutionContext(
                     student_id=identity.student_id or "", verified=identity.verified,
-                    request_id=uuid4().hex,
+                    request_id=operation_id or uuid4().hex,
                 ),
                 confirmation=grant,
                 now=now,
@@ -435,6 +447,7 @@ class AgentOrchestrator:
             status=status, intent=intent.value if intent else None, tool_name=tool_name,
             message=output.message, action_ready=output.status == "success",
             tool_status=output.status,
+            result_data=output.model_dump(mode="json"),
         )
 
     def _build_arguments(
@@ -448,12 +461,26 @@ class AgentOrchestrator:
         e = result.entities
         intent = result.intent
         if intent == AcademicIntent.CREATE_TASK:
-            args = {"title": e.task_title, "subject": e.subject, "due_date": e.deadline_date, "priority": e.priority or "normal"}
+            args = {
+                "title": e.task_title, "subject": e.subject, "due_date": e.deadline_date,
+                "due_time": e.deadline_time, "estimated_study_minutes": e.duration_minutes,
+                "priority": e.priority or "medium",
+            }
         elif intent == AcademicIntent.LIST_TASKS:
-            args = {"status": "all", "subject": e.subject}
+            args = {
+                "status": e.record_status or "all", "subject": e.subject,
+                "due_from": e.deadline_date, "due_to": e.deadline_date,
+                "time_filter": "overdue" if "overdue" in text.casefold() else (
+                    "upcoming" if "upcoming" in text.casefold() else "all"
+                ),
+            }
         elif intent == AcademicIntent.UPDATE_TASK:
             reference, issue = self._resolve_reference(e.task_reference or e.task_title, context.tasks if context else [], memory.last_referenced_task)
-            args = {"reference": reference, "title": e.task_title, "subject": e.subject, "due_date": e.deadline_date, "priority": e.priority}
+            args = {
+                "reference": reference, "title": e.task_title, "subject": e.subject,
+                "due_date": e.deadline_date, "due_time": e.deadline_time,
+                "estimated_study_minutes": e.duration_minutes, "priority": e.priority,
+            }
             if issue:
                 return args, issue
         elif intent in {AcademicIntent.COMPLETE_TASK, AcademicIntent.DELETE_TASK}:
@@ -462,13 +489,75 @@ class AgentOrchestrator:
             if issue:
                 return args, issue
         elif intent == AcademicIntent.ADD_ASSIGNMENT:
-            args = {"title": e.assignment_title, "subject": e.subject, "due_date": e.deadline_date}
+            args = {
+                "title": e.assignment_title, "subject": e.subject,
+                "description": None, "due_date": e.deadline_date,
+                "due_time": e.deadline_time,
+                "estimated_study_minutes": e.duration_minutes,
+                "priority": e.priority or "medium",
+            }
         elif intent == AcademicIntent.VIEW_ASSIGNMENTS:
-            args = {"status": "all", "subject": e.subject}
+            args = {
+                "status": e.record_status or "all", "subject": e.subject,
+                "due_from": e.deadline_date, "due_to": e.deadline_date,
+                "time_filter": "overdue" if "overdue" in text.casefold() else (
+                    "upcoming" if "upcoming" in text.casefold() else "all"
+                ),
+            }
+        elif intent == AcademicIntent.UPDATE_ASSIGNMENT:
+            reference, issue = self._resolve_assignment_reference(
+                e.assignment_reference or e.task_reference,
+                context.assignments if context else [],
+                context.subjects if context else [],
+            )
+            args = {
+                "reference": reference, "title": e.assignment_title,
+                "subject": e.subject, "due_date": e.deadline_date,
+                "due_time": e.deadline_time, "estimated_study_minutes": e.duration_minutes,
+                "priority": e.priority,
+            }
+            if issue:
+                return args, issue
         elif intent == AcademicIntent.ADD_EXAM:
-            args = {"name": e.exam_name or e.subject, "subject": e.subject or e.exam_name, "exam_date": e.exam_date, "exam_time": e.exam_time}
+            args = {
+                "name": e.exam_name or e.subject, "subject": e.subject or e.exam_name,
+                "exam_date": e.exam_date, "exam_time": e.exam_time,
+                "syllabus_topics": e.syllabus_topics or [],
+                "estimated_preparation_minutes": e.estimated_preparation_minutes,
+                "preparation_status": e.preparation_status or "not_started",
+            }
         elif intent == AcademicIntent.VIEW_EXAMS:
-            args = {"from_date": e.exam_date, "to_date": e.exam_date}
+            args = {
+                "period": e.exam_period or "upcoming", "subject": e.subject,
+                "from_date": e.exam_date, "to_date": e.exam_date,
+            }
+        elif intent == AcademicIntent.UPDATE_EXAM:
+            reference, issue = self._resolve_exam_reference(
+                e.exam_reference or e.exam_name or e.subject,
+                context.exams if context else [],
+                context.timezone if context else "UTC",
+                now,
+            )
+            args = {
+                "reference": reference,
+                "subject": e.subject, "name": e.exam_title,
+                "exam_date": e.exam_date, "exam_time": e.exam_time,
+                "syllabus_topics": e.syllabus_topics,
+                "estimated_preparation_minutes": e.estimated_preparation_minutes,
+                "preparation_status": e.preparation_status,
+            }
+            if issue:
+                return args, issue
+        elif intent == AcademicIntent.DELETE_EXAM:
+            reference, issue = self._resolve_exam_reference(
+                e.exam_reference or e.exam_name or e.subject,
+                context.exams if context else [],
+                context.timezone if context else "UTC",
+                now,
+            )
+            args = {"reference": reference}
+            if issue:
+                return args, issue
         elif intent == AcademicIntent.GENERATE_STUDY_PLAN:
             subjects = context.subjects if context else []
             if e.subject:
@@ -548,6 +637,86 @@ class AgentOrchestrator:
         if len(matches) == 1:
             return matches[0].title, None
         return None, "I couldn't match that item in the verified student context. Please identify it by its name."
+
+    @classmethod
+    def _resolve_exam_reference(
+        cls,
+        raw_reference: str | None,
+        records: list[AcademicContextRecord],
+        timezone_name: str,
+        now: datetime,
+    ) -> tuple[str | None, str | None]:
+        raw = (raw_reference or "").strip()
+        folded = raw.casefold()
+        if any(token in folded for token in ("today", "tomorrow", "next ")):
+            local_now = now.astimezone(ZoneInfo(timezone_name))
+            target_date = AcademicIntentClassifier._resolve_relative_date(raw, local_now)
+            if isinstance(target_date, date):
+                matches = [record for record in records if record.due_date == target_date]
+                if len(matches) == 1:
+                    return matches[0].title, None
+                if len(matches) > 1:
+                    return None, "More than one exam is scheduled for that date. Which exam do you mean?"
+                return None, "I couldn't find an upcoming exam on that date in the verified student context."
+        if folded in {"it", "that", "that exam", "the exam", "this exam"}:
+            if len(records) == 1:
+                return records[0].title, None
+            if len(records) > 1:
+                return None, "I found more than one exam. Which one do you mean?"
+            return None, "I couldn't identify an exam in the verified student context."
+        title_matches = [record for record in records if record.title.casefold() == folded]
+        if len(title_matches) == 1:
+            return title_matches[0].title, None
+        if len(title_matches) > 1:
+            return None, "I found more than one matching exam. Which one do you mean?"
+        subject_matches = [record for record in records if (record.subject or "").casefold() == folded]
+        if len(subject_matches) == 1:
+            return subject_matches[0].title, None
+        if len(subject_matches) > 1:
+            return None, "I found more than one matching exam. Which one do you mean?"
+        return None, "I couldn't match that exam in the verified student context. Please identify it by its name."
+
+    @classmethod
+    def _resolve_assignment_reference(
+        cls,
+        raw_reference: str | None,
+        records: list[AcademicContextRecord],
+        subjects: list[str],
+    ) -> tuple[str | None, str | None]:
+        raw = (raw_reference or "").strip()
+        exact = [record for record in records if raw.casefold() in {
+            record.title.casefold(), record.reference.casefold()
+        }]
+        if len(exact) == 1:
+            return exact[0].title, None
+        if len(exact) > 1:
+            return None, "I found more than one matching assignment. Which one do you mean?"
+
+        matched_subjects = [
+            subject for subject in subjects
+            if subject.casefold() in raw.casefold()
+            or any(
+                cls._subject_context_matches(subject, abbreviation)
+                and AcademicIntentClassifier._subject_context_signal(raw, abbreviation)
+                for abbreviation in SUBJECT_ABBREVIATIONS
+            )
+        ]
+        if matched_subjects:
+            candidates = [
+                record for record in records
+                if record.subject is not None and any(
+                    record.subject.casefold() == subject.casefold() for subject in matched_subjects
+                )
+            ]
+        elif raw.casefold() in {"my assignment", "the assignment", "that assignment", "this assignment"}:
+            candidates = records
+        else:
+            candidates = []
+        if len(candidates) == 1:
+            return candidates[0].title, None
+        if len(candidates) > 1:
+            return None, "I found more than one matching assignment. Which one do you mean?"
+        return None, "I couldn't match that assignment in the verified student context. Please identify it by its name."
 
     @staticmethod
     def _subject_was_supplied(text: str, subject: str) -> bool:
@@ -630,6 +799,7 @@ class AgentOrchestrator:
             memory.pending_operation = PendingAgentOperation(
                 tool_name=definition.name, arguments=validated.model_dump(mode="json"),
                 student_id=identity.student_id, confirmation_id=confirmation_id,
+                operation_id=confirmation_id,
                 expires_at=grant.expires_at,
             )
             return AgentResponse(
@@ -672,7 +842,7 @@ class AgentOrchestrator:
         if field == "preference":
             return clean if clean in {"study_start", "study_end", "language", "daily_study_minutes"} else None
         if field == "priority":
-            return clean if clean in {"low", "normal", "high", "urgent"} else None
+            return clean if clean in {"low", "medium", "high"} else None
         if field == "time_of_day":
             return clean.casefold() if clean.casefold() in {"morning", "afternoon", "evening", "night"} else None
         if field in {"due_date", "exam_date", "study_date", "reminder_date"}:

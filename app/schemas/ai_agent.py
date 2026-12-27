@@ -13,26 +13,39 @@ class AgentSchema(BaseModel):
 
 class TaskCreateArgs(AgentSchema):
     title: str = Field(min_length=1, max_length=200)
+    description: str | None = Field(default=None, max_length=2000)
     subject: str | None = Field(default=None, max_length=120)
     due_date: date | None = None
-    priority: Literal["low", "normal", "high", "urgent"] = "normal"
+    due_time: time | None = None
+    estimated_study_minutes: int | None = Field(default=None, ge=1, le=1440)
+    priority: Literal["low", "medium", "high"] = "medium"
 
 
 class TaskListArgs(AgentSchema):
-    status: Literal["all", "open", "completed"] = "open"
+    status: Literal["all", "open", "pending", "in_progress", "completed"] = "open"
     subject: str | None = Field(default=None, max_length=120)
+    due_from: date | None = None
+    due_to: date | None = None
+    time_filter: Literal["all", "upcoming", "overdue"] = "all"
 
 
 class TaskUpdateArgs(AgentSchema):
     reference: str = Field(min_length=1, max_length=200)
     title: str | None = Field(default=None, min_length=1, max_length=200)
+    description: str | None = Field(default=None, max_length=2000)
     subject: str | None = Field(default=None, max_length=120)
     due_date: date | None = None
-    priority: Literal["low", "normal", "high", "urgent"] | None = None
+    due_time: time | None = None
+    estimated_study_minutes: int | None = Field(default=None, ge=1, le=1440)
+    priority: Literal["low", "medium", "high"] | None = None
+    status: Literal["pending", "in_progress"] | None = None
 
     @model_validator(mode="after")
     def has_update(self):
-        if all(getattr(self, field) is None for field in ("title", "subject", "due_date", "priority")):
+        if all(getattr(self, field) is None for field in (
+            "title", "description", "subject", "due_date", "due_time",
+            "estimated_study_minutes", "priority", "status",
+        )):
             raise ValueError("at least one task update field is required")
         return self
 
@@ -44,12 +57,23 @@ class RecordReferenceArgs(AgentSchema):
 class AssignmentCreateArgs(AgentSchema):
     title: str = Field(min_length=1, max_length=200)
     subject: str = Field(min_length=1, max_length=120)
+    description: str | None = Field(default=None, max_length=2000)
     due_date: date | None = None
+    due_time: time | None = None
+    estimated_study_minutes: int | None = Field(default=None, ge=1, le=1440)
+    priority: Literal["low", "medium", "high"] = "medium"
+
+
+class AssignmentUpdateArgs(TaskUpdateArgs):
+    """Assignment fields use the same validated edit shape as general tasks."""
 
 
 class AssignmentListArgs(AgentSchema):
-    status: Literal["all", "open", "completed"] = "open"
+    status: Literal["all", "open", "pending", "in_progress", "completed"] = "open"
     subject: str | None = Field(default=None, max_length=120)
+    due_from: date | None = None
+    due_to: date | None = None
+    time_filter: Literal["all", "upcoming", "overdue"] = "all"
 
 
 class ExamCreateArgs(AgentSchema):
@@ -57,9 +81,34 @@ class ExamCreateArgs(AgentSchema):
     subject: str = Field(min_length=1, max_length=120)
     exam_date: date
     exam_time: time | None = None
+    syllabus_topics: list[str] = Field(default_factory=list, max_length=100)
+    estimated_preparation_minutes: int | None = Field(default=None, ge=1, le=100_000)
+    preparation_status: Literal["not_started", "in_progress", "ready"] = "not_started"
+
+
+class ExamUpdateArgs(AgentSchema):
+    reference: str = Field(min_length=1, max_length=200)
+    subject: str | None = Field(default=None, min_length=1, max_length=120)
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    exam_date: date | None = None
+    exam_time: time | None = None
+    syllabus_topics: list[str] | None = Field(default=None, max_length=100)
+    estimated_preparation_minutes: int | None = Field(default=None, ge=1, le=100_000)
+    preparation_status: Literal["not_started", "in_progress", "ready"] | None = None
+
+    @model_validator(mode="after")
+    def has_update(self):
+        if all(getattr(self, field) is None for field in (
+            "subject", "name", "exam_date", "exam_time", "syllabus_topics",
+            "estimated_preparation_minutes", "preparation_status",
+        )):
+            raise ValueError("at least one exam update field is required")
+        return self
 
 
 class ExamListArgs(AgentSchema):
+    period: Literal["all", "upcoming", "past"] = "upcoming"
+    subject: str | None = Field(default=None, max_length=120)
     from_date: date | None = None
     to_date: date | None = None
 
@@ -132,9 +181,16 @@ class ToolOutput(AgentSchema):
 class AcademicRecord(AgentSchema):
     reference: str = Field(min_length=1, max_length=200)
     title: str = Field(min_length=1, max_length=200)
+    description: str | None = Field(default=None, max_length=2000)
     subject: str | None = Field(default=None, max_length=120)
     due_date: date | None = None
+    due_time: time | None = None
+    estimated_study_minutes: int | None = None
+    priority: Literal["low", "medium", "high"] = "medium"
     status: str | None = Field(default=None, max_length=40)
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    completed_at: datetime | None = None
 
 
 class TaskToolOutput(ToolOutput):
@@ -153,6 +209,10 @@ class ExamRecord(AgentSchema):
     subject: str = Field(min_length=1, max_length=120)
     exam_date: date
     exam_time: time | None = None
+    syllabus_topics: list[str] = Field(default_factory=list, max_length=100)
+    estimated_preparation_minutes: int | None = None
+    preparation_status: Literal["not_started", "in_progress", "ready"] = "not_started"
+    days_remaining: int = 0
 
 
 class ExamToolOutput(ToolOutput):
@@ -287,6 +347,7 @@ class PendingAgentOperation(AgentSchema):
     missing_fields: list[str] = Field(default_factory=list, max_length=12)
     student_id: str | None = None
     confirmation_id: str | None = None
+    operation_id: str | None = None
     expires_at: datetime
 
     @field_validator("expires_at")
@@ -328,5 +389,6 @@ class AgentResponse(AgentSchema):
     context_required_information: list[str] = Field(default_factory=list, max_length=12)
     confirmation_id: str | None = None
     confirmation_arguments: dict[str, object] | None = Field(default=None, max_length=30)
+    result_data: dict[str, object] | None = Field(default=None, max_length=40)
     tool_status: Literal["success", "unavailable", "denied", "failed"] | None = None
 

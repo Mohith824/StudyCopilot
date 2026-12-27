@@ -341,7 +341,7 @@ The script requires typing `SEND SYNTHETIC PROMPTS TO GEMINI` before its eight s
 
 `app/ai/tool_registry.py` contains provider-neutral tool definitions, strict Pydantic argument/output contracts, an intent-to-tool allowlist, and a controlled dispatcher. The dispatcher rejects unknown tools and extra or invalid arguments, requires an internally verified student identity for every tool, applies bounded execution timeouts, sanitizes failures, and requires a one-time confirmation grant for state-changing calls. A grant is bound to the verified student, tool name, validated argument digest, and expiry. The model cannot supply a student ID or trusted record ID as a tool argument; context references must resolve against records from the verified student's context, and ambiguous matches are clarified.
 
-The default registry defines contracts for tasks, assignments, exams, study plans, reminders, progress, and preferences. Their real business logic remains unimplemented in Phases 5–7, so the default registry returns `feature_unavailable` and never reports success. Tests and the offline smoke script register explicitly labelled mock handlers. A success response is emitted only when a registered handler returns a valid typed output with `status="success"`.
+The default registry defines contracts for tasks, assignments, exams, study plans, reminders, progress, and preferences. Phase 5A/5B now provides student-scoped task, assignment, and exam handlers; study plans, reminders, progress, and preferences remain `feature_unavailable`. Tests and the offline smoke script can still register explicitly labelled mock handlers. A success response is emitted only when a registered handler returns a valid typed output with `status="success"`.
 
 `AgentOrchestrator` is an internal service and is not registered in either FastAPI application or the WhatsApp worker. It handles deterministic commands before classification, checks the caller-provided verified identity before loading context, and loads student data only through an injected context provider whose returned student ID must match the verified identity. Profile subjects, preferences, and other student context stay out of Gemini prompts; the orchestrator resolves abbreviations and relative dates locally. The `synthetic_input` flag is a trusted internal caller assertion. The live test script sends only fixed synthetic prompts and uses synthetic student context.
 
@@ -360,3 +360,29 @@ python scripts/test_ai_agent.py --live
 ```
 
 The script requires typing `SEND SYNTHETIC AGENT PROMPTS`. It uses fixed synthetic text and synthetic identity/context fixtures; academic tools stay unavailable in live mode, so the script cannot mutate student data or send WhatsApp messages. `AI_ENABLED` remains false by default in `.env.example`; no additional environment variables are required for this checkpoint.
+
+## Academic tasks, assignments, and exams (Phases 5A/5B)
+
+Tasks and assignments share the `academic_records` MongoDB collection and use `record_type` (`task` or `assignment`) to keep their common title, subject, deadline, priority, status, and timestamps in one schema. Exams use the separate `exams` collection for exam date/time, preparation status, syllabus topics, and preparation duration. Both collections store the trusted BSON student ObjectId and are queried with that owner in every operation. Compound indexes support owner/type/status/deadline/subject lookups; unique owner/operation indexes protect create retries. Date-only due dates and exam dates are stored as ISO calendar dates. Optional time fields stay empty unless supplied. Created/updated/completed timestamps are UTC-aware; overdue and days-remaining calculations use the student's IANA timezone.
+
+The internal service layer validates subjects against the authenticated student's profile. Tool handlers receive the student ID only from the verified dispatcher context, never from Gemini. Tasks, assignments, and exam changes require the existing explicit confirmation flow. Create retries use a persisted owner-scoped operation ID and payload hash; updates atomically record applied operation IDs; completion is an atomic status transition; deletion is a soft delete with an operation tombstone, so retrying the same confirmed operation does not repeat a destructive change. Ambiguous names or subjects are clarified rather than resolved by guessing. The agent is still disconnected from both WhatsApp workers and no academic HTTP routes were added.
+
+Use the synthetic offline smoke test to exercise the tool-to-service path without MongoDB, Gemini, WhatsApp, or student data:
+
+```powershell
+python scripts/test_academic_management.py
+```
+
+Automated coverage uses synthetic repositories and mocked classifiers:
+
+```powershell
+python -m pytest tests/test_academic_management.py tests/test_ai_agent.py -q
+```
+
+An optional MongoDB smoke run requires an explicitly named database containing `test`, `dev`, or `sandbox` that differs from `MONGODB_DB_NAME`. It inserts one randomly identified synthetic student, tests task/assignment/exam persistence and retry idempotency, then removes only that synthetic student's records. The exact database name must be confirmed interactively:
+
+```powershell
+python scripts/test_academic_management.py --mongo-test-db studypilot_phase5_test
+```
+
+The script requires `MONGODB_URI` and exact confirmation `USE NON-PRODUCTION DATABASE studypilot_phase5_test`. Do not select a live database. Existing academic collections and indexes are not dropped or migrated. Soft-deleted records are retained as idempotency tombstones; a retention and purge policy is still needed. The agent's pending confirmation memory is in-process and is not durable across a process restart. The tools are not connected to live WhatsApp processing, and no live Gemini request is used by these tests.

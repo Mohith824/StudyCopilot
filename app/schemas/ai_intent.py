@@ -20,8 +20,11 @@ class AcademicIntent(StrEnum):
     DELETE_TASK = "delete_task"
     ADD_ASSIGNMENT = "add_assignment"
     VIEW_ASSIGNMENTS = "view_assignments"
+    UPDATE_ASSIGNMENT = "update_assignment"
     ADD_EXAM = "add_exam"
     VIEW_EXAMS = "view_exams"
+    UPDATE_EXAM = "update_exam"
+    DELETE_EXAM = "delete_exam"
     GENERATE_STUDY_PLAN = "generate_study_plan"
     RESCHEDULE_STUDY_PLAN = "reschedule_study_plan"
     SET_REMINDER = "set_reminder"
@@ -40,14 +43,22 @@ class AcademicEntities(BaseModel):
     task_title: str | None = Field(default=None, max_length=200)
     task_reference: str | None = Field(default=None, max_length=200)
     assignment_title: str | None = Field(default=None, max_length=200)
+    assignment_reference: str | None = Field(default=None, max_length=200)
     exam_name: str | None = Field(default=None, max_length=200)
+    exam_reference: str | None = Field(default=None, max_length=200)
+    exam_title: str | None = Field(default=None, max_length=200)
     deadline_date: date | None = None
     deadline_time: time | None = None
     exam_date: date | None = None
     # None means no exam time was supplied; date-only exams are valid.
     exam_time: time | None = None
+    exam_period: Literal["all", "upcoming", "past"] | None = None
+    syllabus_topics: list[str] | None = Field(default=None, max_length=100)
+    estimated_preparation_minutes: int | None = Field(default=None, ge=1, le=100_000)
+    preparation_status: Literal["not_started", "in_progress", "ready"] | None = None
     duration_minutes: int | None = Field(default=None, ge=1, le=1440)
-    priority: Literal["low", "normal", "high", "urgent"] | None = None
+    priority: Literal["low", "medium", "high"] | None = None
+    record_status: Literal["all", "open", "pending", "in_progress", "completed"] | None = None
     available_study_minutes: int | None = Field(default=None, ge=1, le=1440)
     available_study_date: date | None = None
     study_date: date | None = None
@@ -62,7 +73,7 @@ class AcademicEntities(BaseModel):
 
     @field_validator(
         "subject", "task_title", "task_reference", "assignment_title", "exam_name",
-        "study_session_reference", "student_timezone",
+        "study_session_reference", "student_timezone", "exam_reference", "exam_title", "assignment_reference",
         "preference_name", "preference_value",
     )
     @classmethod

@@ -13,9 +13,11 @@ from pydantic import BaseModel, ValidationError
 from app.schemas.ai_agent import (
     AssignmentCreateArgs,
     AssignmentListArgs,
+    AssignmentUpdateArgs,
     AssignmentToolOutput,
     ExamCreateArgs,
     ExamListArgs,
+    ExamUpdateArgs,
     ExamToolOutput,
     PreferencesToolOutput,
     PreferencesUpdateArgs,
@@ -89,6 +91,18 @@ class ToolRegistry:
     def register(self, definition: ToolDefinition) -> None:
         if not definition.name or definition.name in self._tools:
             raise ValueError("tool name must be unique and non-empty")
+        if not issubclass(definition.input_model, BaseModel) or not issubclass(definition.output_model, ToolOutput):
+            raise TypeError("tools require Pydantic input and ToolOutput schemas")
+        if definition.mock_tool and definition.handler is None:
+            raise ValueError("a mock tool requires an explicitly supplied handler")
+        if definition.timeout_seconds <= 0:
+            raise ValueError("tool timeout must be positive")
+        self._tools[definition.name] = definition
+
+    def replace(self, definition: ToolDefinition) -> None:
+        """Replace a known unavailable contract with an implemented handler."""
+        if definition.name not in self._tools:
+            raise ValueError("only a registered tool contract can be replaced")
         if not issubclass(definition.input_model, BaseModel) or not issubclass(definition.output_model, ToolOutput):
             raise TypeError("tools require Pydantic input and ToolOutput schemas")
         if definition.mock_tool and definition.handler is None:
@@ -225,8 +239,11 @@ INTENT_TOOL_MAP: dict[AcademicIntent, str] = {
     AcademicIntent.DELETE_TASK: "delete_task",
     AcademicIntent.ADD_ASSIGNMENT: "add_assignment",
     AcademicIntent.VIEW_ASSIGNMENTS: "view_assignments",
+    AcademicIntent.UPDATE_ASSIGNMENT: "update_assignment",
     AcademicIntent.ADD_EXAM: "add_exam",
     AcademicIntent.VIEW_EXAMS: "view_exams",
+    AcademicIntent.UPDATE_EXAM: "update_exam",
+    AcademicIntent.DELETE_EXAM: "delete_exam",
     AcademicIntent.GENERATE_STUDY_PLAN: "generate_study_plan",
     AcademicIntent.RESCHEDULE_STUDY_PLAN: "reschedule_study_plan",
     AcademicIntent.SET_REMINDER: "set_reminder",
@@ -246,8 +263,11 @@ def create_unavailable_tool_registry() -> ToolRegistry:
         ("delete_task", RecordReferenceArgs, TaskToolOutput, True),
         ("add_assignment", AssignmentCreateArgs, AssignmentToolOutput, True),
         ("view_assignments", AssignmentListArgs, AssignmentToolOutput, False),
+        ("update_assignment", AssignmentUpdateArgs, AssignmentToolOutput, True),
         ("add_exam", ExamCreateArgs, ExamToolOutput, True),
         ("view_exams", ExamListArgs, ExamToolOutput, False),
+        ("update_exam", ExamUpdateArgs, ExamToolOutput, True),
+        ("delete_exam", RecordReferenceArgs, ExamToolOutput, True),
         ("generate_study_plan", StudyPlanGenerateArgs, StudyPlanToolOutput, True),
         ("reschedule_study_plan", StudyPlanRescheduleArgs, StudyPlanToolOutput, True),
         ("set_reminder", ReminderSetArgs, ReminderToolOutput, True),

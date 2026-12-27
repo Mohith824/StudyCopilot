@@ -17,4 +17,5 @@ app = FastAPI(
 )
 
 app.state.initialize_student_indexes = False
+app.state.initialize_academic_indexes = False
 app.include_router(whatsapp_webhook_router)

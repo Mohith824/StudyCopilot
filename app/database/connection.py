@@ -14,6 +14,8 @@ from app.database.whatsapp_student_identity_repository import WhatsAppStudentIde
 from app.database.whatsapp_incoming_message_repository import WhatsAppIncomingMessageRepository
 from app.database.whatsapp_conversation_repository import WhatsAppConversationRepository
 from app.database.student_repository import StudentRepository
+from app.database.academic_record_repository import AcademicRecordRepository
+from app.database.exam_repository import ExamRepository
 from app.database.whatsapp_outgoing_message_repository import (
     WhatsAppOutgoingMessageRepository,
     WhatsAppRecipientPreferenceRepository,
@@ -50,6 +52,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             await client.admin.command("ping")
             if getattr(app.state, "initialize_student_indexes", True):
                 await StudentRepository(app.state.database).ensure_indexes()
+            if getattr(app.state, "initialize_academic_indexes", True):
+                await AcademicRecordRepository(app.state.database).ensure_indexes()
+                await ExamRepository(app.state.database).ensure_indexes()
             await WhatsAppIncomingMessageRepository(app.state.database).ensure_indexes()
             await WhatsAppStudentIdentityRepository(app.state.database).ensure_indexes()
             await WhatsAppConversationRepository(app.state.database).ensure_indexes()

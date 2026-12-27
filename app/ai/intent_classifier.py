@@ -40,7 +40,9 @@ SUBJECT_ABBREVIATIONS = {
 SUBJECT_INTENTS = {
     AcademicIntent.ACADEMIC_QUESTION,
     AcademicIntent.ADD_ASSIGNMENT,
+    AcademicIntent.UPDATE_ASSIGNMENT,
     AcademicIntent.ADD_EXAM,
+    AcademicIntent.UPDATE_EXAM,
     AcademicIntent.GENERATE_STUDY_PLAN,
     AcademicIntent.UPDATE_STUDY_PREFERENCES,
 }
@@ -196,7 +198,9 @@ class AcademicIntentClassifier:
             return result
         entities = result.entities.model_copy(deep=True)
         entities.student_timezone = timezone_name
-        if result.intent in {AcademicIntent.ADD_EXAM, AcademicIntent.VIEW_EXAMS}:
+        if result.intent in {
+            AcademicIntent.ADD_EXAM, AcademicIntent.VIEW_EXAMS, AcademicIntent.UPDATE_EXAM
+        }:
             entities.exam_date = relative
         elif result.intent == AcademicIntent.SET_REMINDER:
             entities.reminder_date = relative
@@ -220,11 +224,28 @@ class AcademicIntentClassifier:
             required.append((bool(entities.task_reference or entities.task_title), "task_reference"))
         elif result.intent == AcademicIntent.ADD_ASSIGNMENT:
             required.extend(((bool(entities.assignment_title), "assignment_title"), (bool(entities.subject), "subject")))
+        elif result.intent == AcademicIntent.UPDATE_ASSIGNMENT:
+            required.append((bool(entities.assignment_reference or entities.task_reference), "assignment_reference"))
+            has_change = any((
+                entities.assignment_title, entities.subject, entities.deadline_date,
+                entities.deadline_time, entities.duration_minutes, entities.priority,
+            ))
+            required.append((bool(has_change), "assignment_update_details"))
         elif result.intent == AcademicIntent.ADD_EXAM:
             required.extend((
                 (bool(entities.exam_name or entities.subject), "exam_name_or_subject"),
                 (entities.exam_date is not None, "exam_date"),
             ))
+        elif result.intent == AcademicIntent.UPDATE_EXAM:
+            required.append((bool(entities.exam_reference or entities.exam_name or entities.subject), "exam_reference"))
+            has_change = any((
+                entities.exam_title, entities.subject, entities.exam_date, entities.exam_time,
+                entities.syllabus_topics, entities.estimated_preparation_minutes,
+                entities.preparation_status,
+            ))
+            required.append((bool(has_change), "exam_update_details"))
+        elif result.intent == AcademicIntent.DELETE_EXAM:
+            required.append((bool(entities.exam_reference or entities.exam_name or entities.subject), "exam_reference"))
         elif result.intent == AcademicIntent.SET_REMINDER:
             required.append((bool(entities.task_reference or entities.task_title), "task_reference"))
             required.append((bool(entities.reminder_at or (entities.reminder_date and entities.reminder_time)), "reminder_date_and_time"))

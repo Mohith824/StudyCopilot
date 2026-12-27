@@ -1,0 +1,26 @@
+"""Composition root for internal academic tools and agent context."""
+
+from app.ai.academic_tools import create_academic_tool_registry
+from app.ai.tool_registry import ToolDispatcher
+from app.database.academic_record_repository import AcademicRecordRepository
+from app.database.exam_repository import ExamRepository
+from app.database.student_repository import StudentRepository
+from app.services.academic_context_service import AcademicContextService
+from app.services.academic_management_service import AcademicManagementService
+from app.services.ai_agent_orchestrator import AgentOrchestrator
+from app.services.exam_management_service import ExamManagementService
+
+
+def create_academic_agent(database, classifier, *, memory_store=None) -> AgentOrchestrator:
+    """Compose a verified, internal agent without registering an HTTP route or worker."""
+    students = StudentRepository(database)
+    academic_service = AcademicManagementService(AcademicRecordRepository(database), students)
+    exam_service = ExamManagementService(ExamRepository(database), students)
+    context_service = AcademicContextService(students, academic_service, exam_service)
+    registry = create_academic_tool_registry(academic_service, exam_service)
+    return AgentOrchestrator(
+        classifier,
+        ToolDispatcher(registry),
+        context_provider=context_service,
+        memory_store=memory_store,
+    )

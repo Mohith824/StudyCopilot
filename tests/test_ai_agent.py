@@ -88,7 +88,7 @@ def test_default_registry_contains_every_academic_tool_contract_and_intent_mappi
     registry = create_unavailable_tool_registry()
     expected = {
         "create_task", "list_tasks", "update_task", "complete_task", "delete_task",
-        "add_assignment", "view_assignments", "add_exam", "view_exams",
+        "add_assignment", "view_assignments", "update_assignment", "add_exam", "view_exams", "update_exam", "delete_exam",
         "generate_study_plan", "reschedule_study_plan", "set_reminder",
         "view_reminders", "view_progress", "update_study_preferences",
     }
