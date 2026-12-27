@@ -289,7 +289,7 @@ async def test_duplicate_message_does_not_advance_registration_twice():
     replay = await send(service, "same-message", "REGISTER")
     assert first.conversation_id == replay.conversation_id
     assert replay.current_state == ConversationState.AWAITING_NAME
-    assert "already handled" in replay.reply_text
+    assert replay.reply_text == first.reply_text
     assert database["whatsapp_conversations"].documents[0]["state_version"] == 1
 
 

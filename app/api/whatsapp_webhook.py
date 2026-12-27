@@ -10,11 +10,13 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from app.config import settings
 from app.database.connection import get_database
 from app.database.whatsapp_incoming_message_repository import WhatsAppIncomingMessageRepository
+from app.database.whatsapp_outgoing_message_repository import WhatsAppOutgoingMessageRepository
 from app.services.whatsapp_message_storage_service import WhatsAppMessageStorageService
 from app.services.whatsapp_webhook_service import (
     InvalidWebhookPayload,
     parse_webhook_payload,
     verify_webhook_signature,
+    original_message_datetime,
 )
 
 router = APIRouter(prefix="/api/webhooks/whatsapp", tags=["whatsapp-webhook"])
@@ -134,15 +136,55 @@ async def receive_whatsapp_webhook(request: Request, repository: IncomingMessage
         except Exception:
             return JSONResponse(status_code=503, content={"detail": "Incoming messages could not be stored"})
 
-    # Delivery statuses are deliberately not stored with incoming message records.
+    persisted_status_count = 0
+    if statuses:
+        production_statuses = [
+            delivery
+            for delivery in statuses
+            if not _is_dashboard_placeholder(delivery.business_account_id)
+            and not _is_dashboard_placeholder(delivery.receiving_phone_number_id)
+        ]
+        if not production_statuses:
+            pass
+        else:
+            database = getattr(request.app.state, "database", None)
+            if database is None or not getattr(request.app.state, "database_available", False):
+                return JSONResponse(status_code=503, content={"detail": "Delivery statuses could not be stored"})
+            outgoing_repository = WhatsAppOutgoingMessageRepository(database)
+            for delivery in production_statuses:
+                if (
+                    delivery.business_account_id != settings.whatsapp_business_account_id
+                    or delivery.receiving_phone_number_id != settings.whatsapp_phone_number_id
+                ):
+                    return JSONResponse(status_code=403, content={"detail": "Webhook account scope mismatch"})
+                try:
+                    status_at = original_message_datetime(delivery.timestamp)
+                    if status_at is None:
+                        return JSONResponse(status_code=400, content={"detail": "Delivery status timestamp is missing"})
+                    await outgoing_repository.record_delivery_status(
+                        business_account_id=delivery.business_account_id,
+                        receiving_phone_number_id=delivery.receiving_phone_number_id,
+                        meta_message_id=delivery.message_id,
+                        status=delivery.status,
+                        status_at=status_at,
+                    )
+                    persisted_status_count += 1
+                except InvalidWebhookPayload:
+                    return JSONResponse(status_code=400, content={"detail": "Malformed delivery status timestamp"})
+                except Exception:
+                    return JSONResponse(status_code=503, content={"detail": "Delivery statuses could not be stored"})
+
+    response_content = {
+        "status": "accepted",
+        "messages_received": len(messages),
+        "messages_stored": inserted_count,
+        "duplicates": duplicate_count,
+        "synthetic_messages_ignored": synthetic_messages,
+        "statuses_received": len(statuses),
+    }
+    if persisted_status_count:
+        response_content["statuses_stored"] = persisted_status_count
     return JSONResponse(
         status_code=200,
-        content={
-            "status": "accepted",
-            "messages_received": len(messages),
-            "messages_stored": inserted_count,
-            "duplicates": duplicate_count,
-            "synthetic_messages_ignored": synthetic_messages,
-            "statuses_received": len(statuses),
-        },
+        content=response_content,
     )

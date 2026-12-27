@@ -38,6 +38,14 @@ class Settings(BaseSettings):
     whatsapp_runtime_environment: Literal["test", "live"] = "test"
     whatsapp_live_database_name: str | None = None
     whatsapp_live_delivery_operator_confirmed: bool = False
+    ai_enabled: bool = False
+    ai_provider: str = "gemini"
+    ai_test_mode: bool = True
+    gemini_api_key: SecretStr | None = None
+    gemini_model: str = "gemini-3.5-flash-lite"
+    ai_request_timeout_seconds: float = Field(default=20.0, gt=0, le=120)
+    ai_max_retries: int = Field(default=1, ge=0, le=5)
+    ai_max_output_tokens: int = Field(default=512, ge=32, le=8192)
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
 
@@ -72,7 +80,21 @@ class Settings(BaseSettings):
             ]
             if not recipients or not all(re.fullmatch(r"[1-9]\d{7,14}", value) for value in recipients):
                 raise ValueError("live delivery requires a valid explicit recipient allowlist")
+        if not self.ai_provider.strip():
+            raise ValueError("AI_PROVIDER must not be empty")
+        if not self.gemini_model.strip():
+            raise ValueError("GEMINI_MODEL must not be empty")
         return self
+
+    def ai_configuration_ready(self) -> bool:
+        """Check AI provider settings without contacting the provider."""
+        return bool(
+            self.ai_enabled
+            and self.ai_provider.strip().lower() == "gemini"
+            and self.gemini_api_key is not None
+            and self.gemini_api_key.get_secret_value().strip()
+            and self.gemini_model.strip()
+        )
 
     def live_outgoing_configuration_ready(self) -> bool:
         """Check explicit operator, database, scope, and recipient live gates."""

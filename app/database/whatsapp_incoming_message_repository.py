@@ -2,6 +2,7 @@
 
 import re
 import secrets
+import hashlib
 from datetime import datetime, timedelta, timezone
 
 from pymongo import ASCENDING
@@ -13,7 +14,9 @@ from app.schemas.whatsapp import StoredWhatsAppIncomingMessage
 
 class WhatsAppIncomingMessageRepository:
     def __init__(self, database):
+        self.database = database
         self.collection = database["whatsapp_incoming_messages"]
+        self.scope_locks = None
 
     async def ensure_indexes(self) -> None:
         await self.collection.create_index(
@@ -24,14 +27,111 @@ class WhatsAppIncomingMessageRepository:
             unique=True,
             name="uq_whatsapp_incoming_receiver_message",
         )
+        self.scope_locks = self.database["whatsapp_incoming_processing_locks"]
+        await self.scope_locks.create_index([("scope_key", ASCENDING)], unique=True, name="uq_whatsapp_incoming_scope_lock")
         await self.collection.create_index(
-            [
-                ("processing_status", ASCENDING),
-                ("next_retry_at", ASCENDING),
-                ("received_at", ASCENDING),
-            ],
+            [("processing_status", ASCENDING), ("next_retry_at", ASCENDING), ("received_at", ASCENDING)],
             name="ix_whatsapp_incoming_processing",
         )
+
+    def _scope_lock_collection(self):
+        if self.scope_locks is None:
+            self.scope_locks = self.database["whatsapp_incoming_processing_locks"]
+        return self.scope_locks
+
+    @staticmethod
+    def _scope_for_document(document: dict) -> tuple[str, dict]:
+        business_id = document.get("business_account_id") or ""
+        receiver_id = document.get("receiving_phone_number_id") or ""
+        if document.get("identity_conflict"):
+            kind, key = "message", document.get("whatsapp_message_id", "")
+            selector = {"whatsapp_message_id": key}
+        elif document.get("business_scoped_user_id"):
+            kind, key = "business_scoped_user_id", document["business_scoped_user_id"]
+            selector = {"business_scoped_user_id": key}
+        elif document.get("sender_phone_number"):
+            from app.services.phone_normalization import normalize_phone
+
+            kind, key = "phone_number", normalize_phone(document["sender_phone_number"])
+            selector = {"business_scoped_user_id": None, "sender_phone_number": document["sender_phone_number"]}
+        else:
+            kind, key = "message", document.get("whatsapp_message_id", "")
+            selector = {"whatsapp_message_id": key}
+        digest = hashlib.sha256(f"{business_id}|{receiver_id}|{kind}|{key}".encode()).hexdigest()
+        return digest, {
+            "business_account_id": document.get("business_account_id"),
+            "receiving_phone_number_id": receiver_id,
+            **selector,
+        }
+
+    async def claim_next_sequential(
+        self,
+        worker_id: str,
+        *,
+        lease_seconds: int = 60,
+        max_attempts: int = 5,
+        now: datetime | None = None,
+    ) -> dict | None:
+        """Lock one sender scope and claim its oldest eligible incoming message."""
+        now = now or datetime.now(timezone.utc)
+        cursor = self.collection.find(
+            {
+                "processing_status": "received",
+                "$and": [
+                    {"$or": [{"attempt_count": {"$lt": max_attempts}}, {"attempt_count": {"$exists": False}}]},
+                    {"$or": [{"next_retry_at": {"$exists": False}}, {"next_retry_at": None}, {"next_retry_at": {"$lte": now}}]},
+                ],
+            }
+        ).sort([("received_at", ASCENDING)]).limit(100)
+        candidates = await cursor.to_list(length=100)
+        if not candidates:
+            return None
+        scope_locks = self._scope_lock_collection()
+        for candidate in candidates:
+            scope_key, scope_query = self._scope_for_document(candidate)
+            lock_token = secrets.token_urlsafe(24)
+            try:
+                await scope_locks.find_one_and_update(
+                    {
+                        "scope_key": scope_key,
+                        "$or": [
+                            {"lease_expires_at": {"$exists": False}},
+                            {"lease_expires_at": {"$lte": now}},
+                        ],
+                    },
+                    {"$set": {"claim_token": lock_token, "worker_id": worker_id, "lease_expires_at": now + timedelta(seconds=lease_seconds)}},
+                    upsert=True,
+                    return_document=ReturnDocument.AFTER,
+                )
+            except DuplicateKeyError:
+                continue
+
+            claim_token = secrets.token_urlsafe(32)
+            claimed = await self.collection.find_one_and_update(
+                {
+                    **scope_query,
+                    "processing_status": "received",
+                    "$and": [
+                        {"$or": [{"attempt_count": {"$lt": max_attempts}}, {"attempt_count": {"$exists": False}}]},
+                        {"$or": [{"next_retry_at": {"$exists": False}}, {"next_retry_at": None}, {"next_retry_at": {"$lte": now}}]},
+                    ],
+                },
+                {
+                    "$set": {"processing_status": "processing", "claim_token": claim_token, "worker_id": worker_id, "processing_lease_expires_at": now + timedelta(seconds=lease_seconds)},
+                    "$inc": {"attempt_count": 1},
+                    "$unset": {"completed_at": "", "error_info": ""},
+                },
+                sort=[("received_at", ASCENDING)],
+                return_document=ReturnDocument.AFTER,
+            )
+            if claimed is None:
+                await self.release_scope(scope_key, lock_token)
+                continue
+            return {"claimed_message": claimed, "scope_key": scope_key, "scope_lock_token": lock_token}
+        return None
+
+    async def release_scope(self, scope_key: str, lock_token: str) -> None:
+        await self._scope_lock_collection().delete_one({"scope_key": scope_key, "claim_token": lock_token})
 
     async def insert_if_new(self, message: StoredWhatsAppIncomingMessage) -> bool:
         """Atomically insert once; return False for an existing message without updating it."""
@@ -117,6 +217,9 @@ class WhatsAppIncomingMessageRepository:
         identification_status: str = "not_attempted",
         matched_student_id: str | None = None,
         identity_linkage_status: str = "unverified",
+        routing_status: str = "not_attempted",
+        routing_outgoing_message_id: str | None = None,
+        routing_sanitized_reason: str | None = None,
         now: datetime | None = None,
     ) -> bool:
         now = now or datetime.now(timezone.utc)
@@ -135,6 +238,9 @@ class WhatsAppIncomingMessageRepository:
                     "identification_status": identification_status,
                     "matched_student_id": matched_student_id,
                     "identity_linkage_status": identity_linkage_status,
+                    "routing_status": routing_status,
+                    "routing_outgoing_message_id": routing_outgoing_message_id,
+                    "routing_sanitized_reason": routing_sanitized_reason,
                 },
                 "$unset": {
                     "claim_token": "",

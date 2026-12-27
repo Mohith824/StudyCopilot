@@ -14,6 +14,10 @@ from app.database.whatsapp_student_identity_repository import WhatsAppStudentIde
 from app.database.whatsapp_incoming_message_repository import WhatsAppIncomingMessageRepository
 from app.database.whatsapp_conversation_repository import WhatsAppConversationRepository
 from app.database.student_repository import StudentRepository
+from app.database.whatsapp_outgoing_message_repository import (
+    WhatsAppOutgoingMessageRepository,
+    WhatsAppRecipientPreferenceRepository,
+)
 
 
 def get_database(request: Request) -> Any:
@@ -49,6 +53,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             await WhatsAppIncomingMessageRepository(app.state.database).ensure_indexes()
             await WhatsAppStudentIdentityRepository(app.state.database).ensure_indexes()
             await WhatsAppConversationRepository(app.state.database).ensure_indexes()
+            await WhatsAppOutgoingMessageRepository(app.state.database).ensure_indexes()
+            await WhatsAppRecipientPreferenceRepository(app.state.database).ensure_indexes()
             app.state.database_available = True
         except (PyMongoError, OSError, ValueError):
             app.state.database_available = False

@@ -117,7 +117,7 @@ class StudentRegistrationService:
             )
 
         if conversation is not None and self._is_duplicate(conversation, message_id):
-            return await self._duplicate_result(conversation)
+            return await self._duplicate_result(conversation, message_id)
         if conversation is not None and not conversation.is_active:
             conversation = None
 
@@ -133,22 +133,34 @@ class StudentRegistrationService:
             if conversation is None:
                 return self._result(None, None, "There is no active registration to cancel. Send REGISTER to begin.")
             try:
-                cancelled = await self.conversations.cancel(conversation, message_id=message_id)
+                reply = "Registration cancelled. Your temporary details were cleared."
+                cancelled = await self.conversations.cancel(
+                    conversation,
+                    message_id=message_id,
+                    reply_text=reply,
+                    message_timestamp=message.original_message_timestamp,
+                )
             except ConversationError:
                 return self._result(conversation, conversation.current_state, "I couldn't update that conversation. Please try again.")
-            return self._result(cancelled, conversation.current_state, "Registration cancelled. Your temporary details were cleared.")
+            return self._result(cancelled, conversation.current_state, reply)
 
         if command == "RESTART":
             if conversation is None:
                 return self._result(None, None, "There is no active registration to restart. Send REGISTER to begin.")
             try:
-                reset = await self.conversations.reset(conversation, message_id=message_id)
+                reply = "Registration was reset and temporary details were cleared. Send REGISTER to begin again."
+                reset = await self.conversations.reset(
+                    conversation,
+                    message_id=message_id,
+                    reply_text=reply,
+                    message_timestamp=message.original_message_timestamp,
+                )
             except ConversationError:
                 return self._result(conversation, conversation.current_state, "I couldn't reset that conversation. Please try again.")
             return self._result(
                 reset,
                 conversation.current_state,
-                "Registration was reset and temporary details were cleared. Send REGISTER to begin again.",
+                reply,
             )
 
         if conversation is None:
@@ -174,9 +186,11 @@ class StudentRegistrationService:
                     conversation,
                     message_id=message_id,
                     next_state=ConversationState.AWAITING_NAME,
+                    reply_text=REGISTRATION_STARTED_TEXT,
+                    message_timestamp=message.original_message_timestamp,
                 )
             except DuplicateConversationMessage:
-                return await self._duplicate_result(conversation)
+                return await self._duplicate_result(conversation, message_id)
             except ConversationError:
                 return self._result(conversation, conversation.current_state, "I couldn't start registration. Please send REGISTER again.")
             return self._result(started, conversation.current_state, REGISTRATION_STARTED_TEXT)
@@ -187,15 +201,15 @@ class StudentRegistrationService:
         if conversation.current_state == ConversationState.NEW:
             return self._result(conversation, conversation.current_state, "Send REGISTER when you're ready to begin.")
         if conversation.current_state == ConversationState.AWAITING_NAME:
-            return await self._collect_name(conversation, message_id, text, message.sender_phone_number)
+            return await self._collect_name(conversation, message_id, text, message.sender_phone_number, message.original_message_timestamp)
         if conversation.current_state == ConversationState.AWAITING_DEPARTMENT:
-            return await self._collect_department(conversation, message_id, text, message.sender_phone_number)
+            return await self._collect_department(conversation, message_id, text, message.sender_phone_number, message.original_message_timestamp)
         if conversation.current_state == ConversationState.AWAITING_SEMESTER:
-            return await self._collect_semester(conversation, message_id, text, message.sender_phone_number)
+            return await self._collect_semester(conversation, message_id, text, message.sender_phone_number, message.original_message_timestamp)
         if conversation.current_state == ConversationState.AWAITING_SUBJECTS:
-            return await self._collect_subjects(conversation, message_id, text, message.sender_phone_number)
+            return await self._collect_subjects(conversation, message_id, text, message.sender_phone_number, message.original_message_timestamp)
         if conversation.current_state == ConversationState.AWAITING_STUDY_PREFERENCES:
-            return await self._collect_preferences(conversation, message_id, text, message.sender_phone_number)
+            return await self._collect_preferences(conversation, message_id, text, message.sender_phone_number, message.original_message_timestamp)
         if conversation.current_state == ConversationState.AWAITING_CONFIRMATION:
             if command == "CONFIRM":
                 return await self._finalize(conversation, message, identification)
@@ -206,7 +220,7 @@ class StudentRegistrationService:
             )
         return self._result(conversation, conversation.current_state, "This registration is no longer active. Send REGISTER to begin again.")
 
-    async def _collect_name(self, conversation, message_id, text, phone):
+    async def _collect_name(self, conversation, message_id, text, phone, message_timestamp):
         try:
             candidate = self._candidate(phone, name=text)
         except ValidationError:
@@ -215,9 +229,10 @@ class StudentRegistrationService:
         return await self._advance(
             conversation, message_id, ConversationState.AWAITING_DEPARTMENT, data,
             "Thanks. What is your department? Enter a nonblank department name.",
+            message_timestamp=message_timestamp,
         )
 
-    async def _collect_department(self, conversation, message_id, text, phone):
+    async def _collect_department(self, conversation, message_id, text, phone, message_timestamp):
         try:
             candidate = self._candidate(phone, department=text)
         except ValidationError:
@@ -226,9 +241,10 @@ class StudentRegistrationService:
         return await self._advance(
             conversation, message_id, ConversationState.AWAITING_SEMESTER, data,
             "Which semester are you in? Enter a whole number from 1 to 12.",
+            message_timestamp=message_timestamp,
         )
 
-    async def _collect_semester(self, conversation, message_id, text, phone):
+    async def _collect_semester(self, conversation, message_id, text, phone, message_timestamp):
         if not re.fullmatch(r"\d+", text):
             return self._result(conversation, conversation.current_state, "Please enter a whole number from 1 to 12 for your semester.")
         try:
@@ -239,9 +255,10 @@ class StudentRegistrationService:
         return await self._advance(
             conversation, message_id, ConversationState.AWAITING_SUBJECTS, data,
             "List your subjects separated by commas. You can enter one or more subjects.",
+            message_timestamp=message_timestamp,
         )
 
-    async def _collect_subjects(self, conversation, message_id, text, phone):
+    async def _collect_subjects(self, conversation, message_id, text, phone, message_timestamp):
         subjects = []
         seen = set()
         for raw_subject in text.split(","):
@@ -260,9 +277,10 @@ class StudentRegistrationService:
         return await self._advance(
             conversation, message_id, ConversationState.AWAITING_STUDY_PREFERENCES, data,
             "What time should study start? Use HH:MM in 24-hour time, or DEFAULT (08:00).",
+            message_timestamp=message_timestamp,
         )
 
-    async def _collect_preferences(self, conversation, message_id, text, phone):
+    async def _collect_preferences(self, conversation, message_id, text, phone, message_timestamp):
         data = conversation.temporary_registration_data.model_copy(deep=True)
         step = data.study_preferences_step
         value = text.strip()
@@ -318,6 +336,7 @@ class StudentRegistrationService:
                 ConversationState.AWAITING_CONFIRMATION,
                 data,
                 self._confirmation_summary(data),
+                message_timestamp=message_timestamp,
             )
 
         if used_default:
@@ -328,18 +347,21 @@ class StudentRegistrationService:
             ConversationState.AWAITING_STUDY_PREFERENCES,
             data,
             next_prompt,
+            message_timestamp=message_timestamp,
         )
 
-    async def _advance(self, conversation, message_id, next_state, data, reply):
+    async def _advance(self, conversation, message_id, next_state, data, reply, *, message_timestamp=None):
         try:
             updated = await self.conversations.advance(
                 conversation,
                 message_id=message_id,
                 next_state=next_state,
                 temporary_registration_data=data,
+                reply_text=reply,
+                message_timestamp=message_timestamp,
             )
         except DuplicateConversationMessage:
-            return await self._duplicate_result(conversation)
+            return await self._duplicate_result(conversation, message_id)
         except ConversationExpired:
             return self._result(conversation, conversation.current_state, "This registration expired. Send REGISTER to start a new one.")
         except (ConcurrentConversationUpdate, ConversationError):
@@ -369,9 +391,10 @@ class StudentRegistrationService:
                     conversation,
                     message_id=message.whatsapp_message_id,
                     operation_id=operation_id,
+                    message_timestamp=message.original_message_timestamp,
                 )
         except DuplicateConversationMessage:
-            return await self._duplicate_result(conversation)
+            return await self._duplicate_result(conversation, message.whatsapp_message_id)
         except ConversationError:
             return self._result(conversation, conversation.current_state, "Registration changed before confirmation. Please review the current state and try again.")
 
@@ -399,6 +422,7 @@ class StudentRegistrationService:
                 claimed,
                 message_id=finalization_message_id,
                 operation_id=operation_id,
+                reply_text="Your profile has been created. Registration is complete.",
             )
         except ConversationError:
             return self._result(
@@ -458,6 +482,7 @@ class StudentRegistrationService:
                 conversation,
                 message_id=conversation.finalization_message_id,
                 operation_id=conversation.finalization_operation_id,
+                reply_text="Your profile has been created. Registration is complete.",
             )
         except ConversationError:
             return self._result(
@@ -502,7 +527,16 @@ class StudentRegistrationService:
             student_id=profile.get("id"),
         )
 
-    async def _duplicate_result(self, conversation):
+    async def _duplicate_result(self, conversation, message_id):
+        stored = self.conversations.processed_result_for_message(conversation, message_id)
+        if stored is not None:
+            return StudentRegistrationResult(
+                conversation_id=conversation.conversation_id,
+                previous_state=stored.previous_state,
+                current_state=stored.current_state,
+                reply_text=stored.reply_text,
+                registration_completed=stored.registration_completed,
+            )
         if conversation.current_state == ConversationState.COMPLETED:
             student_id = None
             if conversation.finalization_operation_id:

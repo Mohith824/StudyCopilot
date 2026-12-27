@@ -310,3 +310,53 @@ python -m pytest -q
 For local manual testing, use a dedicated non-production MongoDB database and synthetic identity/message data. Leave live delivery disabled and inject mocked HTTPX transports in tests. Do not use a public student CRUD API, real recipients, real access tokens in scripts, or the real `.env` file for test changes. A direct live-send test is intentionally not part of Phase 3E.4.
 
 This remains an internal local tool, not a public endpoint. There is no OTP delivery or external authentication provider. Operator workstation access, MongoDB credentials, and the independent verification process are trusted security boundaries. The system records only a reference and cannot validate that the operator's external evidence was adequate. Revalidation is enforced during lookup but does not automatically notify operators. Identity records and references need a defined retention and audit policy. Verified identification still does not expose profile details in WhatsApp responses.
+
+## Provider-independent AI and academic intent recognition (Phases 4A/4B)
+
+`app/ai/provider.py` defines asynchronous text and Pydantic-structured generation contracts with optional token usage metadata. `GeminiAIProvider` is the initial adapter and is created only when a caller requests classification; importing the app or starting FastAPI does not create a client or make a request. The provider keeps the model in configuration and uses Google’s official `google-genai` SDK. The selected default is `gemini-3.5-flash-lite`, listed in Google’s [Gemini API model catalog](https://ai.google.dev/gemini-api/docs/models); the user’s Gemini account/model entitlement cannot be confirmed until an explicitly confirmed synthetic live smoke call succeeds. The SDK supports async `client.aio.models.generate_content` and Pydantic response schemas in its [Python documentation](https://googleapis.github.io/python-genai/).
+
+AI is off by default: `AI_ENABLED=false`, `AI_PROVIDER=gemini`, `AI_TEST_MODE=true`, `GEMINI_API_KEY=` (stored as `SecretStr`), `GEMINI_MODEL=gemini-3.5-flash-lite`, `AI_REQUEST_TIMEOUT_SECONDS=20`, `AI_MAX_RETRIES=1`, and `AI_MAX_OUTPUT_TOKENS=512`. Invalid limits are rejected by Pydantic. Test mode prevents an uninjected Gemini provider from making network requests. The app has no AI startup hook and no AI call in either WhatsApp worker or router.
+
+`AcademicIntentClassifier` handles exact `REGISTER`, `CONFIRM`, `CANCEL`, `RESTART`, `HELP`, `STOP`, and `START` commands deterministically before AI. If called with `active_registration=True`, it returns control to the registration service without sending the answer to a provider. Greetings and basic help work locally while AI is disabled. Other requests receive a safe unavailable fallback when AI is disabled or the provider fails.
+
+For other synthetic text, the classifier sends a constrained academic-only prompt to the configured provider and validates the response as `AcademicIntentResult` and typed `AcademicEntities`. With external AI enabled, callers must explicitly pass `synthetic_input=True`; otherwise the classifier returns a safe offline fallback without creating a Gemini provider. The result can describe task, assignment, exam, reminder, study-plan, progress, and preference intents, which the internal provider-independent tool registry maps only to allowlisted contracts. Future-feature intents only report classification; they do not claim an action occurred. Intent recognition is separate from execution readiness: a known action remains its intent, while `action_ready`, missing_required_information, context_required_information, and clarification_needed describe what is needed before execution. User-provided gaps can trigger a question; study-plan subjects are deferred to authorized student context and are never invented or requested solely because they are absent. Explicit academic abbreviations (AI, ML, CV, NLP) are preserved without context and expanded only when supplied authorized context matches uniquely. Assignment due dates and exam dates may be date-only; exact reminder times remain required, and an unstated exam time stays unknown. Relative `today`, `tomorrow`, and `next <weekday>` dates are resolved with an injectable aware reference time and the student's IANA timezone. Other ambiguous dates are left to clarification. Optional confidence is an uncalibrated model hint, not a probability.
+
+Model text is untrusted. Structured output is revalidated in Python, the model has no tools, and arbitrary code or MongoDB queries are not accepted by the schema. Provider errors are translated into sanitized internal error codes; credentials, raw provider errors, and message text are not logged. Do not submit real WhatsApp content, student information, phone numbers, identity details, or credentials. Classification remains disconnected from live message processing while provider data-handling requirements are unresolved.
+
+The offline smoke test reports intent accuracy separately from readiness, including whether user clarification or authorized context is still needed. It uses only a local mock provider and synthetic prompts:
+
+```powershell
+python scripts/test_ai_intents.py
+```
+
+For a live synthetic-only check, use a disposable shell and a Gemini key intended for development. Set `AI_ENABLED=true`, `AI_TEST_MODE=false`, and `GEMINI_API_KEY` in the process environment, then run:
+
+```powershell
+python scripts/test_ai_intents.py --live
+```
+
+The script requires typing `SEND SYNTHETIC PROMPTS TO GEMINI` before its eight synthetic examples are sent. It does not connect to MongoDB or WhatsApp. The account/model availability check is not performed by automated tests, which use mocked providers only.
+
+## Internal academic tool registry and agent orchestration (Phases 4C/4D)
+
+`app/ai/tool_registry.py` contains provider-neutral tool definitions, strict Pydantic argument/output contracts, an intent-to-tool allowlist, and a controlled dispatcher. The dispatcher rejects unknown tools and extra or invalid arguments, requires an internally verified student identity for every tool, applies bounded execution timeouts, sanitizes failures, and requires a one-time confirmation grant for state-changing calls. A grant is bound to the verified student, tool name, validated argument digest, and expiry. The model cannot supply a student ID or trusted record ID as a tool argument; context references must resolve against records from the verified student's context, and ambiguous matches are clarified.
+
+The default registry defines contracts for tasks, assignments, exams, study plans, reminders, progress, and preferences. Their real business logic remains unimplemented in Phases 5–7, so the default registry returns `feature_unavailable` and never reports success. Tests and the offline smoke script register explicitly labelled mock handlers. A success response is emitted only when a registered handler returns a valid typed output with `status="success"`.
+
+`AgentOrchestrator` is an internal service and is not registered in either FastAPI application or the WhatsApp worker. It handles deterministic commands before classification, checks the caller-provided verified identity before loading context, and loads student data only through an injected context provider whose returned student ID must match the verified identity. Profile subjects, preferences, and other student context stay out of Gemini prompts; the orchestrator resolves abbreviations and relative dates locally. The `synthetic_input` flag is a trusted internal caller assertion. The live test script sends only fixed synthetic prompts and uses synthetic student context.
+
+Conversation memory is bounded and in-process. It keeps short outcome summaries, pending clarification fields, and expiring confirmation arguments; it does not retain user message text. Per-identity calls are serialized in-process so a confirmation cannot run twice concurrently in one process. Memory and confirmation state are not durable or shared across workers, so this checkpoint must not be connected to live WhatsApp processing. Production activation needs durable conversation/confirmation state and the real academic business logic.
+
+Run the offline agent smoke test (no provider, database, or WhatsApp calls):
+
+```powershell
+python scripts/test_ai_agent.py
+```
+
+For an explicitly confirmed synthetic Gemini test, configure `AI_ENABLED=true`, `AI_TEST_MODE=false`, and `GEMINI_API_KEY` in the process environment, then run:
+
+```powershell
+python scripts/test_ai_agent.py --live
+```
+
+The script requires typing `SEND SYNTHETIC AGENT PROMPTS`. It uses fixed synthetic text and synthetic identity/context fixtures; academic tools stay unavailable in live mode, so the script cannot mutate student data or send WhatsApp messages. `AI_ENABLED` remains false by default in `.env.example`; no additional environment variables are required for this checkpoint.

@@ -12,6 +12,14 @@ from app.database.student_repository import StudentRepository
 from app.database.whatsapp_incoming_message_repository import WhatsAppIncomingMessageRepository
 from app.database.whatsapp_student_identity_repository import WhatsAppStudentIdentityRepository
 from app.database.whatsapp_conversation_repository import WhatsAppConversationRepository
+from app.database.whatsapp_outgoing_message_repository import (
+    WhatsAppOutgoingMessageRepository,
+    WhatsAppRecipientPreferenceRepository,
+)
+from app.services.student_service import StudentService
+from app.services.whatsapp_conversation_service import ConversationStateService
+from app.services.student_registration_service import StudentRegistrationService
+from app.services.whatsapp_message_router_service import WhatsAppMessageRouterService
 from app.services.whatsapp_message_processing_service import WhatsAppMessageProcessingService
 from app.services.student_identification_service import StudentIdentificationService
 
@@ -51,11 +59,31 @@ async def run_database_worker(stop_event: asyncio.Event) -> None:
         identity_repository = WhatsAppStudentIdentityRepository(database)
         await identity_repository.ensure_indexes()
         await WhatsAppConversationRepository(database).ensure_indexes()
+        outgoing_repository = WhatsAppOutgoingMessageRepository(database)
+        await outgoing_repository.ensure_indexes()
+        preference_repository = WhatsAppRecipientPreferenceRepository(database)
+        await preference_repository.ensure_indexes()
         worker_id = f"{socket.gethostname()}-{uuid4().hex[:12]}"
         identification_service = StudentIdentificationService(student_repository, identity_repository)
+        conversation_service = ConversationStateService(
+            WhatsAppConversationRepository(database),
+            settings.whatsapp_conversation_expiration_seconds,
+        )
+        registration_service = StudentRegistrationService(
+            conversation_service,
+            StudentService(student_repository),
+        )
+        router_service = WhatsAppMessageRouterService(
+            identification_service,
+            registration_service,
+            conversation_service,
+            outgoing_repository,
+            preference_repository,
+            config=settings,
+        )
         service = WhatsAppMessageProcessingService(
             repository,
-            student_identification_service=identification_service,
+            processor=router_service,
             worker_id=worker_id,
         )
         await run_worker_loop(service, stop_event, settings.whatsapp_worker_poll_interval_seconds)

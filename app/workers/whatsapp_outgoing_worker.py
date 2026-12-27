@@ -1,0 +1,95 @@
+"""Standalone worker for safely dispatching durable WhatsApp reply work."""
+
+import asyncio
+import signal
+import socket
+from uuid import uuid4
+
+from pymongo import AsyncMongoClient
+
+from app.config import settings
+from app.database.student_repository import StudentRepository
+from app.database.whatsapp_incoming_message_repository import WhatsAppIncomingMessageRepository
+from app.database.whatsapp_outgoing_message_repository import (
+    WhatsAppOutgoingMessageRepository,
+    WhatsAppRecipientPreferenceRepository,
+)
+from app.database.whatsapp_student_identity_repository import WhatsAppStudentIdentityRepository
+from app.services.student_identification_service import StudentIdentificationService
+from app.services.whatsapp_messaging_service import WhatsAppMessagingService
+from app.services.whatsapp_outgoing_message_service import WhatsAppOutgoingMessageService
+
+
+async def run_outgoing_loop(service, stop_event: asyncio.Event, polling_interval: float) -> None:
+    while not stop_event.is_set():
+        try:
+            did_work = await service.process_one()
+        except Exception:
+            did_work = False
+        if not did_work and not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=polling_interval)
+            except TimeoutError:
+                pass
+
+
+async def run_database_worker(stop_event: asyncio.Event) -> None:
+    if not settings.mongodb_uri:
+        raise RuntimeError("MONGODB_URI must be configured to run the outgoing WhatsApp worker")
+    client = AsyncMongoClient(
+        settings.mongodb_uri,
+        serverSelectionTimeoutMS=3000,
+        connectTimeoutMS=3000,
+        tz_aware=True,
+    )
+    try:
+        await client.admin.command("ping")
+        database = client[settings.mongodb_db_name]
+        student_repository = StudentRepository(database)
+        await student_repository.ensure_indexes()
+        identity_repository = WhatsAppStudentIdentityRepository(database)
+        await identity_repository.ensure_indexes()
+        incoming_repository = WhatsAppIncomingMessageRepository(database)
+        outgoing_repository = WhatsAppOutgoingMessageRepository(database)
+        await outgoing_repository.ensure_indexes()
+        preferences = WhatsAppRecipientPreferenceRepository(database)
+        await preferences.ensure_indexes()
+        worker_id = f"{socket.gethostname()}-{uuid4().hex[:12]}"
+        identification = StudentIdentificationService(student_repository, identity_repository)
+        service = WhatsAppOutgoingMessageService(
+            outgoing_repository,
+            preferences,
+            incoming_repository,
+            WhatsAppMessagingService(config=settings),
+            identification,
+            config=settings,
+            worker_id=worker_id,
+        )
+        await run_outgoing_loop(
+            service,
+            stop_event,
+            settings.whatsapp_outgoing_worker_poll_interval_seconds,
+        )
+    finally:
+        await client.close()
+
+
+async def async_main() -> None:
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def request_shutdown(signum, frame) -> None:
+        loop.call_soon_threadsafe(stop_event.set)
+
+    signal.signal(signal.SIGINT, request_shutdown)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, request_shutdown)
+    await run_database_worker(stop_event)
+
+
+def main() -> None:
+    asyncio.run(async_main())
+
+
+if __name__ == "__main__":
+    main()

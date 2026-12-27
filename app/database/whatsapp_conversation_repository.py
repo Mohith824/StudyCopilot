@@ -186,6 +186,9 @@ class WhatsAppConversationRepository:
         next_state: ConversationState,
         expiration_seconds: int,
         temporary_registration_data: TemporaryRegistrationData | None = None,
+        previous_state: ConversationState | None = None,
+        reply_text: str | None = None,
+        message_timestamp: datetime | None = None,
         now: datetime | None = None,
     ) -> WhatsAppConversation | None:
         now = now or datetime.now(timezone.utc)
@@ -204,13 +207,27 @@ class WhatsAppConversationRepository:
             "updated_at": now,
             "expires_at": now + timedelta(seconds=expiration_seconds),
         }
+        if message_timestamp is not None:
+            changes["last_processed_message_timestamp"] = message_timestamp
         if temporary_registration_data is not None:
             changes["temporary_registration_data"] = temporary_registration_data.model_dump(mode="python")
+        message_result = None
+        if reply_text is not None:
+            message_result = {
+                "message_id": message_id,
+                "previous_state": (previous_state or next_state).value,
+                "current_state": next_state.value,
+                "reply_text": reply_text,
+                "registration_completed": next_state == ConversationState.COMPLETED,
+                "message_timestamp": message_timestamp,
+            }
         return await self._conditional_update(
             conversation_id,
             expected_version=expected_version,
             message_id=message_id,
             changes=changes,
+            message_result=message_result,
+            message_timestamp=message_timestamp,
             now=now,
         )
 
@@ -221,6 +238,9 @@ class WhatsAppConversationRepository:
         expected_version: int,
         message_id: str,
         expiration_seconds: int,
+        previous_state: ConversationState | None = None,
+        reply_text: str | None = None,
+        message_timestamp: datetime | None = None,
         now: datetime | None = None,
     ) -> WhatsAppConversation | None:
         now = now or datetime.now(timezone.utc)
@@ -231,11 +251,24 @@ class WhatsAppConversationRepository:
             "updated_at": now,
             "expires_at": now + timedelta(seconds=expiration_seconds),
         }
+        if message_timestamp is not None:
+            changes["last_processed_message_timestamp"] = message_timestamp
+        message_result = None
+        if reply_text is not None:
+            message_result = {
+                "message_id": message_id,
+                "previous_state": (previous_state or ConversationState.NEW).value,
+                "current_state": ConversationState.NEW.value,
+                "reply_text": reply_text,
+                "message_timestamp": message_timestamp,
+            }
         return await self._conditional_update(
             conversation_id,
             expected_version=expected_version,
             message_id=message_id,
             changes=changes,
+            message_result=message_result,
+            message_timestamp=message_timestamp,
             now=now,
         )
 
@@ -246,6 +279,9 @@ class WhatsAppConversationRepository:
         expected_version: int,
         message_id: str,
         expiration_seconds: int,
+        previous_state: ConversationState | None = None,
+        reply_text: str | None = None,
+        message_timestamp: datetime | None = None,
         now: datetime | None = None,
     ) -> WhatsAppConversation | None:
         return await self.update_state(
@@ -255,6 +291,9 @@ class WhatsAppConversationRepository:
             next_state=ConversationState.CANCELLED,
             expiration_seconds=expiration_seconds,
             temporary_registration_data=TemporaryRegistrationData(),
+            previous_state=previous_state,
+            reply_text=reply_text,
+            message_timestamp=message_timestamp,
             now=now,
         )
 
@@ -266,28 +305,39 @@ class WhatsAppConversationRepository:
         message_id: str,
         operation_id: str,
         expiration_seconds: int,
+        message_timestamp: datetime | None = None,
         now: datetime | None = None,
     ) -> WhatsAppConversation | None:
         now = now or datetime.now(timezone.utc)
+        query = {
+            "conversation_id": conversation_id,
+            "current_state": ConversationState.AWAITING_CONFIRMATION.value,
+            "finalization_status": {"$ne": "in_progress"},
+            "is_active": True,
+            "expires_at": {"$gt": now},
+            "state_version": expected_version,
+            "processed_message_ids": {"$ne": message_id},
+        }
+        if message_timestamp is not None:
+            query["$or"] = [
+                {"last_processed_message_timestamp": {"$exists": False}},
+                {"last_processed_message_timestamp": None},
+                {"last_processed_message_timestamp": {"$lte": message_timestamp}},
+            ]
+        changes = {
+            "finalization_status": "in_progress",
+            "finalization_operation_id": operation_id,
+            "finalization_message_id": message_id,
+            "last_processed_message_id": message_id,
+            "updated_at": now,
+            "expires_at": now + timedelta(seconds=expiration_seconds),
+        }
+        if message_timestamp is not None:
+            changes["last_processed_message_timestamp"] = message_timestamp
         document = await self.collection.find_one_and_update(
+            query,
             {
-                "conversation_id": conversation_id,
-                "current_state": ConversationState.AWAITING_CONFIRMATION.value,
-                "finalization_status": {"$ne": "in_progress"},
-                "is_active": True,
-                "expires_at": {"$gt": now},
-                "state_version": expected_version,
-                "processed_message_ids": {"$ne": message_id},
-            },
-            {
-                "$set": {
-                    "finalization_status": "in_progress",
-                    "finalization_operation_id": operation_id,
-                    "finalization_message_id": message_id,
-                    "last_processed_message_id": message_id,
-                    "updated_at": now,
-                    "expires_at": now + timedelta(seconds=expiration_seconds),
-                },
+                "$set": changes,
                 "$inc": {"state_version": 1},
                 "$addToSet": {"processed_message_ids": message_id},
             },
@@ -302,6 +352,8 @@ class WhatsAppConversationRepository:
         expected_version: int,
         message_id: str,
         operation_id: str,
+        reply_text: str = "Your profile has been created. Registration is complete.",
+        message_timestamp: datetime | None = None,
         now: datetime | None = None,
     ) -> WhatsAppConversation | None:
         now = now or datetime.now(timezone.utc)
@@ -322,8 +374,19 @@ class WhatsAppConversationRepository:
                     "finalization_status": "completed",
                     "temporary_registration_data": TemporaryRegistrationData().model_dump(mode="python"),
                     "updated_at": now,
+                    "last_processed_message_timestamp": message_timestamp,
                 },
                 "$inc": {"state_version": 1},
+                "$addToSet": {
+                    "processed_message_results": {
+                        "message_id": message_id,
+                        "previous_state": ConversationState.AWAITING_CONFIRMATION.value,
+                        "current_state": ConversationState.COMPLETED.value,
+                        "reply_text": reply_text,
+                        "registration_completed": True,
+                        "message_timestamp": message_timestamp,
+                    }
+                },
             },
             return_document=ReturnDocument.AFTER,
         )
@@ -363,16 +426,28 @@ class WhatsAppConversationRepository:
         message_id: str,
         changes: dict,
         now: datetime,
+        message_result: dict | None = None,
+        message_timestamp: datetime | None = None,
     ) -> WhatsAppConversation | None:
+        query = {
+            "conversation_id": conversation_id,
+            "is_active": True,
+            "expires_at": {"$gt": now},
+            "state_version": expected_version,
+            "processed_message_ids": {"$ne": message_id},
+        }
+        if message_timestamp is not None:
+            query["$or"] = [
+                {"last_processed_message_timestamp": {"$exists": False}},
+                {"last_processed_message_timestamp": None},
+                {"last_processed_message_timestamp": {"$lte": message_timestamp}},
+            ]
+        update = {"$set": changes, "$inc": {"state_version": 1}, "$addToSet": {"processed_message_ids": message_id}}
+        if message_result is not None:
+            update["$addToSet"]["processed_message_results"] = message_result
         return_document = await self.collection.find_one_and_update(
-            {
-                "conversation_id": conversation_id,
-                "is_active": True,
-                "expires_at": {"$gt": now},
-                "state_version": expected_version,
-                "processed_message_ids": {"$ne": message_id},
-            },
-            {"$set": changes, "$inc": {"state_version": 1}, "$addToSet": {"processed_message_ids": message_id}},
+            query,
+            update,
             return_document=ReturnDocument.AFTER,
         )
         return WhatsAppConversation.model_validate(return_document) if return_document else None

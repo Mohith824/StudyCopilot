@@ -77,6 +77,7 @@ def parse_webhook_payload(
                     WhatsAppDeliveryStatus(
                         message_id=status.id,
                         status=status.status,
+                        business_account_id=entry.id,
                         recipient_phone_number=status.recipient_id,
                         timestamp=status.timestamp,
                         receiving_phone_number_id=phone_number_id,

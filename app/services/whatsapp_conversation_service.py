@@ -42,6 +42,10 @@ class ConversationExpired(ConversationError):
     pass
 
 
+class StaleConversationMessage(ConversationError):
+    pass
+
+
 class ConversationStateService:
     """Persist conversation state without starting registration or sending replies."""
 
@@ -166,6 +170,18 @@ class ConversationStateService:
             return await self._reconcile_linkage(existing, identity, now or datetime.now(timezone.utc))
         return None
 
+    @staticmethod
+    def processed_result_for_message(
+        conversation: WhatsAppConversation | None,
+        message_id: str,
+    ):
+        if conversation is None:
+            return None
+        for result in conversation.processed_message_results:
+            if result.message_id == message_id:
+                return result
+        return None
+
     async def _reconcile_linkage(
         self,
         existing: WhatsAppConversation,
@@ -203,6 +219,7 @@ class ConversationStateService:
         *,
         message_id: str,
         operation_id: str,
+        message_timestamp: datetime | None = None,
         now: datetime | None = None,
     ) -> WhatsAppConversation:
         now = now or datetime.now(timezone.utc)
@@ -212,6 +229,12 @@ class ConversationStateService:
             raise ConcurrentConversationUpdate("another confirmation is already being finalized")
         if conversation.current_state != ConversationState.AWAITING_CONFIRMATION:
             raise InvalidConversationTransition("registration is not awaiting confirmation")
+        if (
+            message_timestamp is not None
+            and conversation.last_processed_message_timestamp is not None
+            and message_timestamp < conversation.last_processed_message_timestamp
+        ):
+            raise StaleConversationMessage("confirmation is older than the last applied message")
         if message_id in conversation.processed_message_ids:
             raise DuplicateConversationMessage("message was already applied to this conversation")
         claimed = await self.repository.claim_registration_finalization(
@@ -220,6 +243,7 @@ class ConversationStateService:
             message_id=message_id,
             operation_id=operation_id,
             expiration_seconds=self.expiration_seconds,
+            message_timestamp=message_timestamp,
             now=now,
         )
         if claimed is not None:
@@ -241,6 +265,7 @@ class ConversationStateService:
         *,
         message_id: str,
         operation_id: str,
+        reply_text: str = "Your profile has been created. Registration is complete.",
         now: datetime | None = None,
     ) -> WhatsAppConversation:
         finished = await self.repository.finish_registration(
@@ -248,6 +273,8 @@ class ConversationStateService:
             expected_version=conversation.state_version,
             message_id=message_id,
             operation_id=operation_id,
+            reply_text=reply_text,
+            message_timestamp=conversation.last_processed_message_timestamp,
             now=now,
         )
         if finished is not None:
@@ -278,6 +305,8 @@ class ConversationStateService:
         message_id: str,
         next_state: ConversationState,
         temporary_registration_data: TemporaryRegistrationData | None = None,
+        reply_text: str | None = None,
+        message_timestamp: datetime | None = None,
         now: datetime | None = None,
     ) -> WhatsAppConversation:
         now = now or datetime.now(timezone.utc)
@@ -289,6 +318,12 @@ class ConversationStateService:
             raise DuplicateConversationMessage("message was already applied to this conversation")
         if conversation.expires_at <= now or not conversation.is_active:
             raise ConversationExpired("conversation is no longer active")
+        if (
+            message_timestamp is not None
+            and conversation.last_processed_message_timestamp is not None
+            and message_timestamp < conversation.last_processed_message_timestamp
+        ):
+            raise StaleConversationMessage("message timestamp is older than the last applied conversation message")
         if next_state not in self.TRANSITIONS.get(conversation.current_state, set()):
             raise InvalidConversationTransition("requested conversation state transition is not allowed")
 
@@ -301,6 +336,9 @@ class ConversationStateService:
             next_state=next_state,
             expiration_seconds=self.expiration_seconds,
             temporary_registration_data=temporary_registration_data,
+            previous_state=conversation.current_state,
+            reply_text=reply_text,
+            message_timestamp=message_timestamp,
             now=now,
         )
         if updated is not None:
@@ -319,6 +357,8 @@ class ConversationStateService:
         conversation: WhatsAppConversation,
         *,
         message_id: str,
+        reply_text: str | None = None,
+        message_timestamp: datetime | None = None,
         now: datetime | None = None,
     ) -> WhatsAppConversation:
         return await self.advance(
@@ -326,6 +366,8 @@ class ConversationStateService:
             message_id=message_id,
             next_state=ConversationState.CANCELLED,
             temporary_registration_data=TemporaryRegistrationData(),
+            reply_text=reply_text,
+            message_timestamp=message_timestamp,
             now=now,
         )
 
@@ -334,6 +376,8 @@ class ConversationStateService:
         conversation: WhatsAppConversation,
         *,
         message_id: str,
+        reply_text: str | None = None,
+        message_timestamp: datetime | None = None,
         now: datetime | None = None,
     ) -> WhatsAppConversation:
         now = now or datetime.now(timezone.utc)
@@ -346,6 +390,9 @@ class ConversationStateService:
             expected_version=conversation.state_version,
             message_id=message_id,
             expiration_seconds=self.expiration_seconds,
+            previous_state=conversation.current_state,
+            reply_text=reply_text,
+            message_timestamp=message_timestamp,
             now=now,
         )
         if updated is not None:

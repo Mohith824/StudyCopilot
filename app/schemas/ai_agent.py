@@ -1,0 +1,332 @@
+"""Internal, validated context and response contracts for AI orchestration."""
+
+from datetime import date, datetime, time, timezone
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+
+class AgentSchema(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class TaskCreateArgs(AgentSchema):
+    title: str = Field(min_length=1, max_length=200)
+    subject: str | None = Field(default=None, max_length=120)
+    due_date: date | None = None
+    priority: Literal["low", "normal", "high", "urgent"] = "normal"
+
+
+class TaskListArgs(AgentSchema):
+    status: Literal["all", "open", "completed"] = "open"
+    subject: str | None = Field(default=None, max_length=120)
+
+
+class TaskUpdateArgs(AgentSchema):
+    reference: str = Field(min_length=1, max_length=200)
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    subject: str | None = Field(default=None, max_length=120)
+    due_date: date | None = None
+    priority: Literal["low", "normal", "high", "urgent"] | None = None
+
+    @model_validator(mode="after")
+    def has_update(self):
+        if all(getattr(self, field) is None for field in ("title", "subject", "due_date", "priority")):
+            raise ValueError("at least one task update field is required")
+        return self
+
+
+class RecordReferenceArgs(AgentSchema):
+    reference: str = Field(min_length=1, max_length=200)
+
+
+class AssignmentCreateArgs(AgentSchema):
+    title: str = Field(min_length=1, max_length=200)
+    subject: str = Field(min_length=1, max_length=120)
+    due_date: date | None = None
+
+
+class AssignmentListArgs(AgentSchema):
+    status: Literal["all", "open", "completed"] = "open"
+    subject: str | None = Field(default=None, max_length=120)
+
+
+class ExamCreateArgs(AgentSchema):
+    name: str = Field(min_length=1, max_length=200)
+    subject: str = Field(min_length=1, max_length=120)
+    exam_date: date
+    exam_time: time | None = None
+
+
+class ExamListArgs(AgentSchema):
+    from_date: date | None = None
+    to_date: date | None = None
+
+    @model_validator(mode="after")
+    def date_order(self):
+        if self.from_date and self.to_date and self.from_date > self.to_date:
+            raise ValueError("from_date must not be after to_date")
+        return self
+
+
+class StudyPlanGenerateArgs(AgentSchema):
+    available_minutes: int = Field(ge=1, le=1440)
+    study_date: date
+    subjects: list[str] = Field(min_length=1, max_length=30)
+    preferences: dict[str, str] = Field(default_factory=dict, max_length=20)
+
+
+class StudyPlanRescheduleArgs(AgentSchema):
+    reference: str = Field(min_length=1, max_length=200)
+    study_date: date
+    time_of_day: Literal["morning", "afternoon", "evening", "night"]
+
+
+class ReminderSetArgs(AgentSchema):
+    reference: str = Field(min_length=1, max_length=200)
+    reminder_at: datetime
+
+    @field_validator("reminder_at")
+    @classmethod
+    def aware_datetime(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("reminder_at must include a timezone")
+        return value.astimezone(timezone.utc)
+
+
+class ReminderListArgs(AgentSchema):
+    status: Literal["all", "upcoming", "completed"] = "upcoming"
+
+
+class ProgressArgs(AgentSchema):
+    period: Literal["week", "month", "semester"] = "week"
+
+
+class PreferencesUpdateArgs(AgentSchema):
+    preference: Literal["study_start", "study_end", "language", "daily_study_minutes"]
+    value: str = Field(min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def validate_preference_value(self):
+        if self.preference == "daily_study_minutes":
+            try:
+                minutes = int(self.value)
+            except ValueError:
+                raise ValueError("daily_study_minutes must be an integer") from None
+            if not 1 <= minutes <= 1440:
+                raise ValueError("daily_study_minutes must be between 1 and 1440")
+        elif self.preference in {"study_start", "study_end"}:
+            try:
+                time.fromisoformat(self.value)
+            except ValueError:
+                raise ValueError("study preference time must be valid ISO time") from None
+        return self
+
+
+class ToolOutput(AgentSchema):
+    status: Literal["success", "unavailable", "denied", "failed"]
+    message: str = Field(min_length=1, max_length=400)
+
+
+class AcademicRecord(AgentSchema):
+    reference: str = Field(min_length=1, max_length=200)
+    title: str = Field(min_length=1, max_length=200)
+    subject: str | None = Field(default=None, max_length=120)
+    due_date: date | None = None
+    status: str | None = Field(default=None, max_length=40)
+
+
+class TaskToolOutput(ToolOutput):
+    item: AcademicRecord | None = None
+    items: list[AcademicRecord] = Field(default_factory=list, max_length=100)
+
+
+class AssignmentToolOutput(ToolOutput):
+    item: AcademicRecord | None = None
+    items: list[AcademicRecord] = Field(default_factory=list, max_length=100)
+
+
+class ExamRecord(AgentSchema):
+    reference: str = Field(min_length=1, max_length=200)
+    name: str = Field(min_length=1, max_length=200)
+    subject: str = Field(min_length=1, max_length=120)
+    exam_date: date
+    exam_time: time | None = None
+
+
+class ExamToolOutput(ToolOutput):
+    item: ExamRecord | None = None
+    items: list[ExamRecord] = Field(default_factory=list, max_length=100)
+
+
+class StudySession(AgentSchema):
+    subject: str = Field(min_length=1, max_length=120)
+    starts_at: datetime
+    duration_minutes: int = Field(ge=1, le=1440)
+
+    @field_validator("starts_at")
+    @classmethod
+    def aware_start(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("study session timestamp must include a timezone")
+        return value.astimezone(timezone.utc)
+
+
+class StudyPlanToolOutput(ToolOutput):
+    sessions: list[StudySession] = Field(default_factory=list, max_length=100)
+
+
+class ReminderRecord(AgentSchema):
+    reference: str = Field(min_length=1, max_length=200)
+    title: str = Field(min_length=1, max_length=200)
+    remind_at: datetime
+    status: Literal["upcoming", "completed", "cancelled"]
+
+    @field_validator("remind_at")
+    @classmethod
+    def aware_reminder(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("reminder timestamp must include a timezone")
+        return value.astimezone(timezone.utc)
+
+
+class ReminderToolOutput(ToolOutput):
+    item: ReminderRecord | None = None
+    items: list[ReminderRecord] = Field(default_factory=list, max_length=100)
+
+
+class ProgressSummary(AgentSchema):
+    completed_tasks: int = Field(ge=0)
+    pending_tasks: int = Field(ge=0)
+    completed_assignments: int = Field(ge=0)
+    total_assignments: int = Field(ge=0)
+
+
+class ProgressToolOutput(ToolOutput):
+    progress: ProgressSummary | None = None
+
+
+class StudyPreferences(AgentSchema):
+    study_start: str | None = None
+    study_end: str | None = None
+    language: str | None = None
+    daily_study_minutes: int | None = Field(default=None, ge=1, le=1440)
+
+
+class PreferencesToolOutput(ToolOutput):
+    preferences: StudyPreferences | None = None
+
+
+class AcademicContextRecord(AgentSchema):
+    """A minimal authorized context record; reference is a safe display label, never an ID."""
+
+    reference: str = Field(min_length=1, max_length=200)
+    title: str = Field(min_length=1, max_length=200)
+    subject: str | None = Field(default=None, max_length=120)
+    due_date: date | None = None
+    status: str | None = Field(default=None, max_length=40)
+
+
+class StudentAgentContext(AgentSchema):
+    """Only data a verified identity is permitted to use for this request."""
+
+    student_id: str = Field(min_length=1)
+    subjects: list[str] = Field(default_factory=list, max_length=30)
+    department: str | None = Field(default=None, max_length=100)
+    semester: int | None = Field(default=None, ge=1, le=12)
+    timezone: str = "Asia/Kolkata"
+    study_preferences: StudyPreferences = Field(default_factory=StudyPreferences)
+    relevant_academic_information: list[str] = Field(default_factory=list, max_length=30)
+    tasks: list[AcademicContextRecord] = Field(default_factory=list, max_length=100)
+    assignments: list[AcademicContextRecord] = Field(default_factory=list, max_length=100)
+    exams: list[AcademicContextRecord] = Field(default_factory=list, max_length=100)
+    study_sessions: list[AcademicContextRecord] = Field(default_factory=list, max_length=100)
+
+    @field_validator("timezone")
+    @classmethod
+    def valid_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError("timezone must be a valid IANA timezone") from None
+        return value
+
+
+class AgentIdentityContext(AgentSchema):
+    """Internal identity assertion supplied by an authenticated caller."""
+
+    scope_key: str = Field(min_length=1, max_length=200)
+    verified: bool = False
+    student_id: str | None = None
+
+    @model_validator(mode="after")
+    def verified_requires_student(self):
+        if self.verified and not self.student_id:
+            raise ValueError("verified identity requires a student ID")
+        return self
+
+
+class AgentTurn(AgentSchema):
+    intent: str = Field(max_length=60)
+    outcome: str = Field(max_length=60)
+    message: str = Field(max_length=400)
+    created_at: datetime
+
+    @field_validator("created_at")
+    @classmethod
+    def aware_turn_time(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("agent turn timestamp must include a timezone")
+        return value.astimezone(timezone.utc)
+
+
+class PendingAgentOperation(AgentSchema):
+    tool_name: str = Field(min_length=1, max_length=80)
+    arguments: dict[str, object] = Field(max_length=30)
+    missing_fields: list[str] = Field(default_factory=list, max_length=12)
+    student_id: str | None = None
+    confirmation_id: str | None = None
+    expires_at: datetime
+
+    @field_validator("expires_at")
+    @classmethod
+    def aware_expiration(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("pending operation expiration must include a timezone")
+        return value.astimezone(timezone.utc)
+
+
+class AgentConversationMemory(AgentSchema):
+    """Bounded, in-process turn and pending-operation state."""
+
+    student_id: str | None = None
+    turns: list[AgentTurn] = Field(default_factory=list, max_length=6)
+    pending_operation: PendingAgentOperation | None = None
+    last_referenced_task: str | None = None
+    updated_at: datetime
+
+    @field_validator("updated_at")
+    @classmethod
+    def aware_update_time(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("agent memory timestamp must include a timezone")
+        return value.astimezone(timezone.utc)
+
+
+class AgentResponse(AgentSchema):
+    status: Literal[
+        "deterministic", "classified", "clarification", "confirmation_required",
+        "tool_result", "unauthorized", "unavailable", "error",
+    ]
+    intent: str | None = None
+    tool_name: str | None = None
+    message: str = Field(min_length=1, max_length=500)
+    action_ready: bool = False
+    clarification_needed: bool = False
+    missing_information: list[str] = Field(default_factory=list, max_length=12)
+    context_required_information: list[str] = Field(default_factory=list, max_length=12)
+    confirmation_id: str | None = None
+    confirmation_arguments: dict[str, object] | None = Field(default=None, max_length=30)
+    tool_status: Literal["success", "unavailable", "denied", "failed"] | None = None
+

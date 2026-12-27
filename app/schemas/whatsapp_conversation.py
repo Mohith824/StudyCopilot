@@ -71,6 +71,24 @@ class ConversationIdentity(BaseModel):
         return self
 
 
+class ProcessedConversationMessage(BaseModel):
+    message_id: str
+    previous_state: ConversationState
+    current_state: ConversationState
+    reply_text: str
+    registration_completed: bool = False
+    message_timestamp: datetime | None = None
+
+    @field_validator("message_timestamp")
+    @classmethod
+    def utc_message_timestamp(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("message timestamps must be timezone-aware")
+        return value.astimezone(timezone.utc)
+
+
 class WhatsAppConversation(BaseModel):
     """Persisted conversation, including internal identity dedupe fields."""
 
@@ -93,6 +111,8 @@ class WhatsAppConversation(BaseModel):
     state_version: int = Field(default=0, ge=0)
     last_processed_message_id: str | None = None
     processed_message_ids: list[str] = Field(default_factory=list)
+    processed_message_results: list[ProcessedConversationMessage] = Field(default_factory=list)
+    last_processed_message_timestamp: datetime | None = None
     is_active: bool = True
     finalization_status: Literal["not_started", "in_progress", "completed"] = "not_started"
     finalization_operation_id: str | None = None
@@ -103,9 +123,11 @@ class WhatsAppConversation(BaseModel):
     def normalized_sender_phone(cls, value: str | None) -> str | None:
         return normalize_phone(value) if value else None
 
-    @field_validator("created_at", "updated_at", "expires_at")
+    @field_validator("created_at", "updated_at", "expires_at", "last_processed_message_timestamp")
     @classmethod
-    def require_utc_aware(cls, value: datetime) -> datetime:
+    def require_utc_aware(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("conversation timestamps must be timezone-aware")
         return value.astimezone(timezone.utc)

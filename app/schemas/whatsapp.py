@@ -105,6 +105,11 @@ class StoredWhatsAppIncomingMessage(BaseModel):
     matched_student_id: str | None = None
     identity_linkage_status: Literal["unverified", "verified"] = "unverified"
     identity_conflict: bool = False
+    source_authenticated: bool = False
+    routing_status: Literal["not_attempted", "reply", "no_reply"] = "not_attempted"
+    routing_outgoing_message_id: str | None = None
+    routing_sanitized_reason: str | None = Field(default=None, max_length=64)
+    synthetic_source: bool = False
 
     @field_validator(
         "original_message_timestamp",
@@ -125,6 +130,7 @@ class StoredWhatsAppIncomingMessage(BaseModel):
 class WhatsAppDeliveryStatus(BaseModel):
     message_id: str
     status: str
+    business_account_id: str | None = None
     recipient_phone_number: str | None = None
     timestamp: str | None = None
     receiving_phone_number_id: str | None = None
