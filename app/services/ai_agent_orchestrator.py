@@ -322,6 +322,26 @@ class AgentOrchestrator:
 
         confirmation: ToolConfirmationGrant | None = None
         if definition.mutating:
+            preview_payload = None
+            preview_data = None
+            if definition.preview_handler is not None:
+                preview = await self.dispatcher.preview(
+                    tool_name, validated.model_dump(mode="json"),
+                    execution_context=ToolExecutionContext(
+                        student_id=identity.student_id, verified=True, request_id=uuid4().hex,
+                    ),
+                )
+                if preview.output.status != "success":
+                    response = AgentResponse(
+                        status="unavailable" if preview.output.status == "unavailable" else "error",
+                        intent=result.intent.value, tool_name=tool_name,
+                        message=preview.output.message, action_ready=False,
+                        tool_status=preview.output.status,
+                    )
+                    await self._remember(identity, memory, response, now, result)
+                    return response
+                preview_payload = preview.trusted_payload
+                preview_data = preview.output.model_dump(mode="json")
             grant = self.dispatcher.issue_confirmation(
                 definition, validated, student_id=identity.student_id,
                 expires_at=confirmation_expiration(now, self.confirmation_ttl_seconds),
@@ -334,6 +354,7 @@ class AgentOrchestrator:
                 confirmation_id=confirmation_id,
                 operation_id=confirmation_id,
                 expires_at=grant.expires_at,
+                preview_payload=preview_payload,
             )
             response = AgentResponse(
                 status="confirmation_required", intent=result.intent.value,
@@ -341,6 +362,7 @@ class AgentOrchestrator:
                 message="Review the exact operation arguments below, then send CONFIRM before the operation expires.",
                 action_ready=True, confirmation_id=confirmation_id,
                 confirmation_arguments=validated.model_dump(mode="json", exclude_none=True),
+                result_data=preview_data,
             )
             await self._remember(identity, memory, response, now, result)
             return response
@@ -401,6 +423,7 @@ class AgentOrchestrator:
         response = await self._execute(
             pending.tool_name, validated.model_dump(mode="json"), identity, grant, now, None,
             operation_id=pending.operation_id or pending.confirmation_id,
+            confirmation_payload=pending.preview_payload,
         )
         if response.status == "error":
             memory.pending_operation = pending
@@ -418,6 +441,7 @@ class AgentOrchestrator:
         intent: AcademicIntent | None,
         *,
         operation_id: str | None = None,
+        confirmation_payload: dict[str, object] | None = None,
     ) -> AgentResponse:
         try:
             result = await self.dispatcher.dispatch(
@@ -425,6 +449,7 @@ class AgentOrchestrator:
                 execution_context=ToolExecutionContext(
                     student_id=identity.student_id or "", verified=identity.verified,
                     request_id=operation_id or uuid4().hex,
+                    confirmation_payload=confirmation_payload,
                 ),
                 confirmation=grant,
                 now=now,
@@ -582,16 +607,25 @@ class AgentOrchestrator:
                 elif len(explicit) > 1:
                     return {}, "Which profile subject should I include in the study plan?"
             preferences = context.study_preferences.model_dump(exclude_none=True) if context else {}
-            args = {"available_minutes": e.available_study_minutes, "study_date": e.available_study_date, "subjects": subjects, "preferences": {key: str(value) for key, value in preferences.items()}}
+            local_today = now.astimezone(ZoneInfo(context.timezone if context else "UTC")).date()
+            period = "weekly" if any(token in text.casefold() for token in ("week", "weekly", "next seven days")) else "daily"
+            args = {
+                "available_minutes": e.available_study_minutes or (context.study_preferences.daily_study_minutes if context else None),
+                "study_date": e.available_study_date or e.study_date or local_today,
+                "subjects": subjects,
+                "preferences": {key: str(value) for key, value in preferences.items()},
+                "period": period,
+                "priority_overrides": e.priority_overrides,
+            }
         elif intent == AcademicIntent.RESCHEDULE_STUDY_PLAN:
-            reference, issue = self._resolve_reference(
-                e.study_session_reference,
-                context.study_sessions if context else [],
-                memory.last_referenced_task,
-            )
-            args = {"reference": reference, "study_date": e.study_date, "time_of_day": e.time_of_day}
-            if issue:
-                return args, issue
+            local_today = now.astimezone(ZoneInfo(context.timezone if context else "UTC")).date()
+            period = "weekly" if any(token in text.casefold() for token in ("week", "weekly", "next seven days")) else "daily"
+            args = {
+                "study_date": e.study_date or e.available_study_date or local_today,
+                "available_minutes": e.available_study_minutes or (context.study_preferences.daily_study_minutes if context else None),
+                "period": period,
+                "priority_overrides": e.priority_overrides,
+            }
         elif intent == AcademicIntent.SET_REMINDER:
             reference, issue = self._resolve_reference(e.task_reference or e.task_title, (context.tasks + context.assignments + context.exams) if context else [], memory.last_referenced_task)
             reminder_at = e.reminder_at
@@ -791,6 +825,22 @@ class AgentOrchestrator:
                 missing_information=missing,
             )
         if definition.mutating:
+            preview_payload = None
+            preview_data = None
+            if definition.preview_handler is not None:
+                preview = await self.dispatcher.preview(
+                    definition.name, validated.model_dump(mode="json"),
+                    execution_context=ToolExecutionContext(
+                        student_id=identity.student_id or "", verified=True, request_id=uuid4().hex,
+                    ),
+                )
+                if preview.output.status != "success":
+                    return AgentResponse(
+                        status="error", intent=pending.tool_name, tool_name=pending.tool_name,
+                        message=preview.output.message, action_ready=False, tool_status=preview.output.status,
+                    )
+                preview_payload = preview.trusted_payload
+                preview_data = preview.output.model_dump(mode="json")
             grant = self.dispatcher.issue_confirmation(
                 definition, validated, student_id=identity.student_id or "",
                 expires_at=confirmation_expiration(now, self.confirmation_ttl_seconds),
@@ -801,6 +851,7 @@ class AgentOrchestrator:
                 student_id=identity.student_id, confirmation_id=confirmation_id,
                 operation_id=confirmation_id,
                 expires_at=grant.expires_at,
+                preview_payload=preview_payload,
             )
             return AgentResponse(
                 status="confirmation_required", intent=pending.tool_name,
@@ -808,6 +859,7 @@ class AgentOrchestrator:
                 message="Review the exact operation arguments below, then send CONFIRM before the operation expires.",
                 action_ready=True, confirmation_id=confirmation_id,
                 confirmation_arguments=validated.model_dump(mode="json", exclude_none=True),
+                result_data=preview_data,
             )
         memory.pending_operation = None
         return await self._execute(

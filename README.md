@@ -151,7 +151,7 @@ Example payload shape (IDs and content are synthetic):
 
 ## Student profile data
 
-Each `students` document contains `name`, unique normalized `phone_number`, `department`, `semester` (supported range 1–12), `subjects`, IANA `timezone`, `preferences` (`study_start`, `study_end`, `language`), and UTC-aware `created_at` and `updated_at`. MongoDB stores an ObjectId in `_id`; API responses expose it as the string `id`. Phone numbers are not authentication identities.
+Each `students` document contains `name`, unique normalized `phone_number`, `department`, `semester` (supported range 1–12), `subjects`, IANA `timezone`, `preferences` (`study_start`, `study_end`, `language`, optional `daily_study_minutes`), and UTC-aware `created_at` and `updated_at`. MongoDB stores an ObjectId in `_id`; API responses expose it as the string `id`. Phone numbers are not authentication identities.
 
 ## Student API
 
@@ -251,6 +251,37 @@ python -m pytest tests/test_student_registration.py tests/test_whatsapp_conversa
 ```
 
 The tests use synthetic Mongo-like collections and synthetic identities; they do not connect to MongoDB or Meta. For a manual local check, use the same pattern with a dedicated non-production database: construct the internal registration service, supply synthetic `StoredWhatsAppIncomingMessage` objects and an `unknown_student` identification result, then submit `REGISTER`, each requested answer, and finally `CONFIRM`. Inspect the conversation state and student count between steps. Do not run this against real student data or connect it to automated replies in this phase.
+
+## Deterministic study planning and rescheduling (Phases 5C/5D)
+
+Study planning runs inside the verified academic tool boundary. The planner reads only authorized student context and the owner-scoped `academic_records` and `exams` data already loaded there. It does not send this context to Gemini. Gemini classifies the request and extracts supplied values; the deterministic service computes every score, slot, break, split, and unscheduled-work result. There is no public planning API, and neither the main nor webhook application enables live WhatsApp AI processing.
+
+Generation first creates a preview. The agent returns the validated schedule, estimated durations, and unscheduled work, then requests the existing student-bound confirmation. Confirmation persists that exact preview; it does not recalculate a different schedule. `study_plans` stores one current plan per student, period, and start date, with plan and state versions, generation time, timezone, source academic IDs, source digest, sessions, and prior plan snapshots. Unique owner/period/start-date indexing and atomic expected-version updates prevent competing saves from silently overwriting each other. Session mutation operations have durable operation IDs.
+
+The score is `0.25 × deadline proximity + 0.20 × academic importance + 0.15 × overdue + 0.20 × exam urgency + 0.10 × remaining workload + 0.10 × explicit priority`. Every component is in `[0,100]`. Deadline proximity is 100 for due today/overdue, 85 within two days, 65 within a week, 40 within two weeks, 20 later, and 0 with no deadline. Overdue is 100 only when the date is before the student's local date. Base academic importance is 50 for tasks, 75 for assignments, 90 for exams. Exam urgency is 100 within two days, 75 within a week, 45 within two weeks, 15 otherwise, and 0 for non-exams. Remaining workload is `min(100, estimated minutes / 120 × 100)`. Explicit priority is low=25, medium=60, high=100. Default record priority supplies that component unless a validated user override is supplied. Ties sort by score descending, deadline ascending (missing dates last), record type, title case-folded, then source ID.
+
+`available_minutes` is a per-day study cap; weekly plans apply it independently to each of seven days. Sessions are split into at most 50 study minutes by default, with 10-minute gaps (break time does not consume the study-minute cap). Student `study_start` and `study_end` preferences bound daily slots. Today's first session cannot start in the past. Times are generated in the student's IANA timezone and stored as UTC-aware timestamps. Date-only academic deadlines remain dates and are never assigned invented times. Records without an explicit estimate appear under unscheduled work as `missing_duration_estimate`; their duration is never guessed. Remaining estimated work that cannot fit is reported as unscheduled. Completed/deleted academic records are excluded, and completed sessions are carried into a replacement plan; skipped work remains eligible for reallocation. Planned time and actual completed time are separate, and completion is always explicit.
+
+If profile preferences do not include `daily_study_minutes`, a request must state available minutes. Subjects must come from authorized student context. Session state transitions use a plan version and state version; stale writes fail. The system provides at-least-once-safe idempotency for repository mutations but makes no exactly-once claim across external effects. Historical plan snapshots are embedded in a MongoDB document, so retention/compaction policy is needed before very long-lived use. Prioritization weights and block/break sizes are service defaults in `app/services/study_planning_service.py` and can be configured by constructing the service with another normalized weight set.
+
+Run the offline planner smoke and tests with the project's virtual environment:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\test_study_planning.py
+.\.venv\Scripts\python.exe -m pytest tests\test_study_planning.py
+.\.venv\Scripts\python.exe scripts\test_academic_management.py
+.\.venv\Scripts\python.exe scripts\test_ai_agent.py
+```
+
+An optional MongoDB check requires an isolated database name such as `studypilot_test_local_001`, a configured `MONGODB_URI`, and a distinct `MONGODB_DB_NAME`. It refuses a live runtime and requires the exact confirmation phrase. It writes and then deletes only a plan under a newly generated synthetic ObjectId:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\test_study_planning.py --mongo-test-db studypilot_test_local_001
+```
+
+Add `--debug` to that command to print sanitized pass/fail stages for database connection, index creation, synthetic context setup, planning, persistence, retrieval, and cleanup. Failure diagnostics include an exception category and safe error code/detail; they never print the MongoDB URI or credentials.
+
+The smoke test uses 15-second connection and server-selection timeouts, keeps the driver's normal TLS verification, and emits only a short sanitized failure. No live MongoDB test is run by the default suite. The planner is not wired to the WhatsApp worker; proactive reminders, adaptive learning, long-term memory, and Phases 6/7 tools remain unavailable.
 
 ## Verified WhatsApp identity linkage (Phase 3E.3)
 

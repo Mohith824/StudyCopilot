@@ -56,6 +56,7 @@ class ToolExecutionContext:
     student_id: str
     verified: bool
     request_id: str
+    confirmation_payload: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -71,6 +72,13 @@ class ToolDispatchResult:
     tool_name: str
     output: ToolOutput
     mock_tool: bool = False
+    trusted_payload: dict[str, object] | None = None
+
+
+@dataclass(frozen=True)
+class ToolPreviewResult:
+    output: ToolOutput
+    trusted_payload: dict[str, object]
 
 
 @dataclass(frozen=True)
@@ -82,6 +90,7 @@ class ToolDefinition:
     mutating: bool = False
     mock_tool: bool = False
     timeout_seconds: float = 5.0
+    preview_handler: Callable[[BaseModel, ToolExecutionContext], Awaitable[ToolPreviewResult]] | None = None
 
 
 class ToolRegistry:
@@ -167,6 +176,7 @@ class ToolDispatcher:
                         student_id=execution_context.student_id,
                         verified=True,
                         request_id=execution_context.request_id,
+                        confirmation_payload=execution_context.confirmation_payload,
                     ),
                 ),
                 timeout=definition.timeout_seconds,
@@ -196,6 +206,32 @@ class ToolDispatcher:
             arguments_digest=ToolDispatcher.arguments_digest(arguments),
             expires_at=expires_at.astimezone(timezone.utc),
         )
+
+    async def preview(self, tool_name: str, arguments: dict[str, object], *,
+                      execution_context: ToolExecutionContext) -> ToolDispatchResult:
+        definition = self.registry.get(tool_name)
+        if definition is None:
+            raise ToolDispatchError("unknown_tool")
+        if not execution_context.verified or not execution_context.student_id:
+            return self._status(definition, "denied", "verified_identity_required")
+        if definition.preview_handler is None:
+            return self._status(definition, "unavailable", "preview_unavailable")
+        try:
+            validated = definition.input_model.model_validate_json(
+                json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
+            )
+            result = await asyncio.wait_for(definition.preview_handler(validated, execution_context),
+                                            timeout=definition.timeout_seconds)
+            if not isinstance(result, ToolPreviewResult):
+                raise ValueError("preview contract invalid")
+            output = definition.output_model.model_validate(result.output)
+            return ToolDispatchResult(tool_name, output, definition.mock_tool, result.trusted_payload)
+        except asyncio.TimeoutError:
+            return self._status(definition, "failed", "tool_timeout")
+        except (ValidationError, TypeError, ValueError):
+            return self._status(definition, "failed", "tool_execution_failed")
+        except Exception:
+            return self._status(definition, "failed", "tool_execution_failed")
 
     @staticmethod
     def arguments_digest(arguments: BaseModel) -> str:

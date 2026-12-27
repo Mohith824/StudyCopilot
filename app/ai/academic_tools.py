@@ -1,6 +1,6 @@
 """Trusted adapters from validated agent contracts to academic services."""
 
-from app.ai.tool_registry import ToolDefinition, ToolRegistry, create_unavailable_tool_registry
+from app.ai.tool_registry import ToolDefinition, ToolPreviewResult, ToolRegistry, create_unavailable_tool_registry
 from app.schemas.ai_agent import (
     AcademicRecord,
     AssignmentToolOutput,
@@ -12,7 +12,7 @@ from app.schemas.ai_agent import (
 from app.schemas.academic import AcademicRecordCreate, AcademicRecordUpdate, ExamCreate, ExamUpdate
 
 
-def create_academic_tool_registry(academics, exams) -> ToolRegistry:
+def create_academic_tool_registry(academics, exams, study_planner=None) -> ToolRegistry:
     """Build the normal allowlist and replace only implemented Phase 5 tools."""
     from app.schemas.ai_agent import (
         AssignmentCreateArgs,
@@ -132,7 +132,59 @@ def create_academic_tool_registry(academics, exams) -> ToolRegistry:
         registry.replace(ToolDefinition(
             name, input_model, output_model, handler=handler, mutating=mutating,
         ))
+    if study_planner is not None:
+        from app.schemas.ai_agent import StudyPlanGenerateArgs, StudyPlanRescheduleArgs, StudyPlanToolOutput
+        from app.schemas.study_plan import StudyPlanPreview
+
+        async def _preview(args, context, *, period):
+            student = await study_planner._context(context.student_id)
+            available = args.available_minutes
+            subjects = args.subjects if hasattr(args, "subjects") else student.subjects
+            preferences = args.preferences if hasattr(args, "preferences") else student.study_preferences.model_dump(exclude_none=True)
+            preview = await study_planner.preview(
+                context.student_id, period=period, start_date=args.study_date,
+                available_minutes=available, subjects=subjects, preferences=preferences,
+                priority_overrides=args.priority_overrides,
+            )
+            payload = {"preview": preview.model_dump(mode="json")}
+            return ToolPreviewResult(_plan_output(preview.plan, preview=True), payload)
+
+        async def preview_generate(args, context):
+            return await _preview(args, context, period=args.period)
+
+        async def save_plan(args, context):
+            if not context.confirmation_payload or "preview" not in context.confirmation_payload:
+                return StudyPlanToolOutput(status="denied", message="A reviewed plan preview is required.")
+            preview = StudyPlanPreview.model_validate(context.confirmation_payload["preview"])
+            saved = await study_planner.save_preview(context.student_id, preview, context.request_id)
+            return _plan_output(saved, preview=False)
+
+        async def preview_reschedule(args, context):
+            return await _preview(args, context, period=args.period)
+
+        registry.replace(ToolDefinition(
+            "generate_study_plan", StudyPlanGenerateArgs, StudyPlanToolOutput,
+            handler=save_plan, mutating=True, preview_handler=preview_generate, timeout_seconds=10,
+        ))
+        registry.replace(ToolDefinition(
+            "reschedule_study_plan", StudyPlanRescheduleArgs, StudyPlanToolOutput,
+            handler=save_plan, mutating=True, preview_handler=preview_reschedule, timeout_seconds=10,
+        ))
     return registry
+
+
+def _plan_output(plan, *, preview: bool):
+    from app.schemas.ai_agent import StudySession, StudyPlanToolOutput
+    return StudyPlanToolOutput(
+        status="success",
+        message=("Plan preview is ready. Durations are estimates; send CONFIRM to save this exact version."
+                 if preview else "Study plan saved."),
+        sessions=[StudySession(subject=session.subject, starts_at=session.starts_at,
+                               duration_minutes=session.planned_duration_minutes)
+                  for session in plan.sessions],
+        plan_id=plan.plan_id, plan_version=plan.plan_version, period=plan.period,
+        unscheduled=[item.model_dump(mode="json") for item in plan.unscheduled_work], preview=preview,
+    )
 
 
 def _task_item(record) -> AcademicRecord:

@@ -124,12 +124,15 @@ class StudyPlanGenerateArgs(AgentSchema):
     study_date: date
     subjects: list[str] = Field(min_length=1, max_length=30)
     preferences: dict[str, str] = Field(default_factory=dict, max_length=20)
+    period: Literal["daily", "weekly"] = "daily"
+    priority_overrides: dict[str, Literal["low", "medium", "high"]] = Field(default_factory=dict, max_length=100)
 
 
 class StudyPlanRescheduleArgs(AgentSchema):
-    reference: str = Field(min_length=1, max_length=200)
     study_date: date
-    time_of_day: Literal["morning", "afternoon", "evening", "night"]
+    available_minutes: int = Field(ge=1, le=1440)
+    period: Literal["daily", "weekly"] = "daily"
+    priority_overrides: dict[str, Literal["low", "medium", "high"]] = Field(default_factory=dict, max_length=100)
 
 
 class ReminderSetArgs(AgentSchema):
@@ -234,7 +237,12 @@ class StudySession(AgentSchema):
 
 
 class StudyPlanToolOutput(ToolOutput):
-    sessions: list[StudySession] = Field(default_factory=list, max_length=100)
+    sessions: list[StudySession] = Field(default_factory=list, max_length=300)
+    plan_id: str | None = None
+    plan_version: int | None = None
+    period: Literal["daily", "weekly"] | None = None
+    unscheduled: list[dict[str, object]] = Field(default_factory=list, max_length=300)
+    preview: bool = False
 
 
 class ReminderRecord(AgentSchema):
@@ -286,6 +294,10 @@ class AcademicContextRecord(AgentSchema):
     subject: str | None = Field(default=None, max_length=120)
     due_date: date | None = None
     status: str | None = Field(default=None, max_length=40)
+    source_record_id: str | None = Field(default=None, max_length=64)
+    record_type: Literal["task", "assignment", "exam"] | None = None
+    estimated_minutes: int | None = Field(default=None, ge=1, le=100_000)
+    priority: Literal["low", "medium", "high"] = "medium"
 
 
 class StudentAgentContext(AgentSchema):
@@ -348,6 +360,7 @@ class PendingAgentOperation(AgentSchema):
     student_id: str | None = None
     confirmation_id: str | None = None
     operation_id: str | None = None
+    preview_payload: dict[str, object] | None = Field(default=None, max_length=40)
     expires_at: datetime
 
     @field_validator("expires_at")

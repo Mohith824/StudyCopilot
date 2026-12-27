@@ -27,12 +27,13 @@ class AcademicContextService:
             raise ValueError("student context could not be authorized")
         tasks = await self.academics.list(student_id, "task", status="open", limit=100)
         assignments = await self.academics.list(student_id, "assignment", status="open", limit=100)
-        exams = await self.exams.list(student_id, period="upcoming", limit=100)
+        exams = await self.exams.list(student_id, period="all", limit=100)
         profile_preferences = student.get("preferences", {}) or {}
         preferences = StudyPreferences(
             study_start=str(profile_preferences.get("study_start", "08:00")),
             study_end=str(profile_preferences.get("study_end", "20:00")),
             language=str(profile_preferences.get("language", "en")),
+            daily_study_minutes=profile_preferences.get("daily_study_minutes"),
         )
         return StudentAgentContext(
             student_id=student_id,
@@ -53,6 +54,10 @@ class AcademicContextService:
                 subject=item.subject,
                 due_date=item.exam_date,
                 status=item.preparation_status,
+                source_record_id=item.id,
+                record_type="exam",
+                estimated_minutes=item.estimated_preparation_minutes,
+                priority="high",
             ) for item in exams],
         )
 
@@ -64,4 +69,8 @@ def _context_record(item) -> AcademicContextRecord:
         subject=item.subject,
         due_date=item.due_date,
         status=item.status,
+        source_record_id=item.id,
+        record_type=item.record_type,
+        estimated_minutes=item.estimated_study_minutes,
+        priority=item.priority,
     )

@@ -58,6 +58,7 @@ class AcademicEntities(BaseModel):
     preparation_status: Literal["not_started", "in_progress", "ready"] | None = None
     duration_minutes: int | None = Field(default=None, ge=1, le=1440)
     priority: Literal["low", "medium", "high"] | None = None
+    priority_overrides: dict[str, Literal["low", "medium", "high"]] = Field(default_factory=dict, max_length=100)
     record_status: Literal["all", "open", "pending", "in_progress", "completed"] | None = None
     available_study_minutes: int | None = Field(default=None, ge=1, le=1440)
     available_study_date: date | None = None

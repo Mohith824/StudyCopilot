@@ -15,6 +15,7 @@ class StudentPreferences(BaseModel):
     study_start: time = time(8, 0)
     study_end: time = time(20, 0)
     language: str = "en"
+    daily_study_minutes: int | None = Field(default=None, ge=1, le=1440)
 
     @model_validator(mode="after")
     def check_interval(self):
