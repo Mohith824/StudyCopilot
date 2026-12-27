@@ -1,6 +1,7 @@
 """Internal routing from durable incoming WhatsApp events to safe reply work."""
 
 import re
+import hashlib
 from dataclasses import dataclass
 
 from pydantic import BaseModel
@@ -18,6 +19,7 @@ from app.services.student_identification_service import (
     StudentIdentificationService,
 )
 from app.services.student_registration_service import StudentRegistrationService
+from app.schemas.ai_agent import AgentIdentityContext, AgentResponse
 from app.services.whatsapp_conversation_service import (
     ConversationError,
     ConversationStateService,
@@ -39,6 +41,7 @@ class WhatsAppMessageRouterService:
         outgoing: WhatsAppOutgoingMessageRepository,
         preferences: WhatsAppRecipientPreferenceRepository,
         *,
+        agent=None,
         config: Settings = settings,
     ):
         self.identification = identification
@@ -46,6 +49,7 @@ class WhatsAppMessageRouterService:
         self.conversations = conversations
         self.outgoing = outgoing
         self.preferences = preferences
+        self.agent = agent
         self.config = config
 
     async def route_message(self, message: StoredWhatsAppIncomingMessage) -> RoutedIncomingMessage:
@@ -127,6 +131,51 @@ class WhatsAppMessageRouterService:
                 stored_result.reply_text,
                 conversation,
                 conversation_id=conversation.conversation_id,
+            )
+
+        # The worker only supplies a verified application identity here. The router
+        # gate is separate from AI_ENABLED; the classifier has a second, explicit
+        # external-data gate and defaults to a local unavailable response.
+        if (
+            self.config.whatsapp_agent_enabled
+            and self.agent is not None
+            and identification.status == "existing_student_profile_match"
+            and identification.linkage_status == "verified"
+            and identification.matched_student_id
+        ):
+            scoped_identity = message.business_scoped_user_id or destination
+            scope_material = "\0".join((
+                message.business_account_id or "",
+                message.receiving_phone_number_id or "",
+                "business_scoped_user_id" if message.business_scoped_user_id else "phone_number",
+                scoped_identity,
+            ))
+            scope_key = "whatsapp:" + hashlib.sha256(scope_material.encode("utf-8")).hexdigest()
+            identity = AgentIdentityContext(
+                scope_key=scope_key,
+                verified=True,
+                student_id=identification.matched_student_id,
+            )
+            agent_response = await self.agent.handle(
+                text,
+                identity=identity,
+                synthetic_input=False,
+                source_message_id=message.whatsapp_message_id,
+                external_data_authorized=(
+                    self.config.whatsapp_agent_external_ai_enabled
+                    and message.source_authenticated
+                    and not message.synthetic_source
+                ),
+            )
+            reply = AgentResponse.model_validate(agent_response).message
+            return await self._queue_reply(
+                message,
+                identification,
+                destination,
+                reply,
+                conversation,
+                requires_verified_identity=True,
+                expected_student_id=identification.matched_student_id,
             )
 
         if identification.status == "existing_student_profile_match":

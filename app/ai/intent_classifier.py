@@ -72,6 +72,7 @@ class AcademicIntentClassifier:
         active_registration: bool = False,
         reference_now: datetime | None = None,
         synthetic_input: bool = False,
+        external_data_authorized: bool | None = None,
         authorized_student_subjects: list[str] | None = None,
     ) -> AcademicIntentResult:
         clean = text.strip() if isinstance(text, str) else ""
@@ -103,11 +104,23 @@ class AcademicIntentClassifier:
                 classification_source="offline_fallback",
                 fallback_message="AI classification is unavailable. I can still help with registration and deterministic commands.",
             )
-        if not self.config.ai_test_mode and not synthetic_input:
+        if external_data_authorized is False and not synthetic_input:
             return AcademicIntentResult(
                 intent=AcademicIntent.UNKNOWN,
                 classification_source="offline_fallback",
-                fallback_message="External AI classification is restricted to explicitly supplied synthetic text in this phase.",
+                fallback_message="External AI classification is not authorized for this request.",
+            )
+        if external_data_authorized is True and not self.config.whatsapp_agent_external_ai_enabled:
+            return AcademicIntentResult(
+                intent=AcademicIntent.UNKNOWN,
+                classification_source="offline_fallback",
+                fallback_message="External WhatsApp AI is not enabled.",
+            )
+        if external_data_authorized is None and not self.config.ai_test_mode and not synthetic_input:
+            return AcademicIntentResult(
+                intent=AcademicIntent.UNKNOWN,
+                classification_source="offline_fallback",
+                fallback_message="External AI classification is restricted to explicitly supplied synthetic text.",
             )
 
         try:

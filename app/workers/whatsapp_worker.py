@@ -22,6 +22,16 @@ from app.services.student_registration_service import StudentRegistrationService
 from app.services.whatsapp_message_router_service import WhatsAppMessageRouterService
 from app.services.whatsapp_message_processing_service import WhatsAppMessageProcessingService
 from app.services.student_identification_service import StudentIdentificationService
+from app.ai.intent_classifier import AcademicIntentClassifier
+from app.services.academic_agent_factory import create_academic_agent
+from app.services.student_memory_service import StudentMemoryService
+from app.services.whatsapp_academic_agent_service import WhatsAppAcademicAgentService
+from app.database.academic_record_repository import AcademicRecordRepository
+from app.database.exam_repository import ExamRepository
+from app.database.study_plan_repository import StudyPlanRepository
+from app.database.reminder_repository import ReminderRepository, SchedulerJobRepository
+from app.database.student_memory_repository import StudentMemoryRepository
+from app.database.recommendation_feedback_repository import RecommendationFeedbackRepository
 
 
 async def run_worker_loop(processing_service, stop_event: asyncio.Event, polling_interval: float) -> None:
@@ -81,6 +91,32 @@ async def run_database_worker(stop_event: asyncio.Event) -> None:
             preference_repository,
             config=settings,
         )
+        if settings.whatsapp_agent_enabled:
+            # Initialize the same owner-scoped repositories used by the public
+            # internal factory. No request is sent to an AI provider here.
+            academic_repository = AcademicRecordRepository(database)
+            await academic_repository.ensure_indexes()
+            exam_repository = ExamRepository(database)
+            await exam_repository.ensure_indexes()
+            plan_repository = StudyPlanRepository(database)
+            await plan_repository.ensure_indexes()
+            reminder_repository = ReminderRepository(database)
+            await reminder_repository.ensure_indexes()
+            await SchedulerJobRepository(database).ensure_indexes()
+            memory_repository = StudentMemoryRepository(database)
+            await memory_repository.ensure_indexes()
+            await RecommendationFeedbackRepository(database).ensure_indexes()
+            agent = create_academic_agent(
+                database,
+                AcademicIntentClassifier(config=settings),
+            )
+            memory_service = StudentMemoryService(
+                memory_repository,
+                retention_days=settings.agent_memory_retention_days,
+                maximum_entries=settings.agent_memory_max_entries,
+                context_limit=settings.agent_memory_context_limit,
+            )
+            router_service.agent = WhatsAppAcademicAgentService(agent, memory_service)
         service = WhatsAppMessageProcessingService(
             repository,
             processor=router_service,

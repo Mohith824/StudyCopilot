@@ -38,6 +38,10 @@ class Settings(BaseSettings):
     whatsapp_runtime_environment: Literal["test", "live"] = "test"
     whatsapp_live_database_name: str | None = None
     whatsapp_live_delivery_operator_confirmed: bool = False
+    # WhatsApp-to-agent routing is an independent, fail-closed feature gate.
+    whatsapp_agent_enabled: bool = False
+    # Separate consent gate for sending non-synthetic WhatsApp text to an external LLM.
+    whatsapp_agent_external_ai_enabled: bool = False
     ai_enabled: bool = False
     ai_provider: str = "gemini"
     ai_test_mode: bool = True
@@ -87,6 +91,15 @@ class Settings(BaseSettings):
                 raise ValueError("live delivery confirmation cannot be set in test environment")
         elif self.whatsapp_outgoing_test_mode:
             raise ValueError("live environment cannot use WhatsApp outgoing test mode")
+        if self.whatsapp_agent_external_ai_enabled:
+            if not self.whatsapp_agent_enabled:
+                raise ValueError("external WhatsApp AI requires the WhatsApp agent integration to be enabled")
+            if self.whatsapp_runtime_environment != "live":
+                raise ValueError("external WhatsApp AI requires an explicitly live runtime environment")
+            if self.ai_test_mode:
+                raise ValueError("external WhatsApp AI cannot run in AI test mode")
+            if not self.ai_configuration_ready():
+                raise ValueError("external WhatsApp AI requires complete AI provider configuration")
         if self.whatsapp_live_outgoing_delivery_enabled:
             if not self.whatsapp_automatic_replies_enabled:
                 raise ValueError("live delivery requires automatic replies to be explicitly enabled")

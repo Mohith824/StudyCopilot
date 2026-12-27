@@ -1,6 +1,7 @@
 """WhatsApp settings readiness tests; no external services are contacted."""
 
 from pydantic import SecretStr
+import pytest
 
 from app.config import Settings
 
@@ -58,3 +59,26 @@ def test_ai_key_is_secret_and_configuration_readiness_is_not_a_connection_check(
     assert config.ai_configuration_ready() is True
     assert "synthetic-gemini-key" not in repr(config.gemini_api_key)
     assert isinstance(config.gemini_api_key, SecretStr)
+
+
+def test_whatsapp_agent_and_external_ai_gates_are_disabled_by_default():
+    config = Settings(_env_file=None, ai_enabled=True, gemini_api_key="synthetic-key")
+    assert config.whatsapp_agent_enabled is False
+    assert config.whatsapp_agent_external_ai_enabled is False
+
+
+def test_external_whatsapp_ai_requires_all_independent_live_gates():
+    with pytest.raises(ValueError, match="integration to be enabled"):
+        Settings(_env_file=None, whatsapp_agent_external_ai_enabled=True)
+
+    with pytest.raises(ValueError, match="AI test mode"):
+        Settings(
+            _env_file=None,
+            whatsapp_agent_enabled=True,
+            whatsapp_agent_external_ai_enabled=True,
+            whatsapp_runtime_environment="live",
+            whatsapp_outgoing_test_mode=False,
+            ai_enabled=True,
+            ai_test_mode=True,
+            gemini_api_key="synthetic-key",
+        )

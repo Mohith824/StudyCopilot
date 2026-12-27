@@ -1,6 +1,7 @@
-"""Internal, provider-neutral academic agent orchestration (not wired to WhatsApp)."""
+"""Internal, provider-neutral academic agent orchestration."""
 
 import asyncio
+from contextvars import ContextVar
 import hashlib
 import json
 from contextlib import asynccontextmanager
@@ -31,6 +32,8 @@ from app.schemas.ai_agent import (
     StudentAgentContext,
 )
 from app.schemas.ai_intent import AcademicIntent, AcademicIntentResult
+
+_SOURCE_MESSAGE_ID: ContextVar[str | None] = ContextVar("agent_source_message_id", default=None)
 
 
 class AgentContextProvider(Protocol):
@@ -107,11 +110,18 @@ class AgentOrchestrator:
         *,
         identity: AgentIdentityContext,
         synthetic_input: bool = False,
+        source_message_id: str | None = None,
+        external_data_authorized: bool = False,
     ) -> AgentResponse:
         async with self._lock_for_identity(identity):
-            return await self._handle_unlocked(
-                text, identity=identity, synthetic_input=synthetic_input
-            )
+            token = _SOURCE_MESSAGE_ID.set(source_message_id)
+            try:
+                return await self._handle_unlocked(
+                    text, identity=identity, synthetic_input=synthetic_input,
+                    external_data_authorized=external_data_authorized,
+                )
+            finally:
+                _SOURCE_MESSAGE_ID.reset(token)
 
     @asynccontextmanager
     async def _lock_for_identity(self, identity: AgentIdentityContext):
@@ -142,6 +152,7 @@ class AgentOrchestrator:
         *,
         identity: AgentIdentityContext,
         synthetic_input: bool,
+        external_data_authorized: bool,
     ) -> AgentResponse:
         now = self.clock()
         if now.tzinfo is None or now.utcoffset() is None:
@@ -150,6 +161,19 @@ class AgentOrchestrator:
         memory = await self.memory_store.get(
             self._memory_key(identity), student_id=identity.student_id if identity.verified else None
         ) if identity.verified else AgentConversationMemory(updated_at=now)
+        source_message_id = _SOURCE_MESSAGE_ID.get()
+        if source_message_id and identity.verified:
+            receipt = next(
+                (item for item in memory.processed_messages if item.get("message_id") == source_message_id),
+                None,
+            )
+            if receipt is not None:
+                try:
+                    return AgentResponse.model_validate(receipt.get("response"))
+                except ValidationError:
+                    # A malformed legacy receipt is ignored; current operation
+                    # and ownership checks still govern all later processing.
+                    pass
         command = self._command(text)
         if command is not None:
             response = await self._handle_command(command, identity, memory, now)
@@ -194,6 +218,7 @@ class AgentOrchestrator:
                     # No profile fields, including timezone or subjects, are sent to an LLM.
                     student_timezone="UTC",
                     synthetic_input=synthetic_input,
+                    external_data_authorized=external_data_authorized,
                     reference_now=now,
                 ),
                 timeout=self.request_timeout_seconds,
@@ -205,6 +230,10 @@ class AgentOrchestrator:
 
         if result.provider_error_category:
             response = self._response("unavailable", "Intent classification is temporarily unavailable.")
+            await self._remember(identity, memory, response, now, result)
+            return response
+        if result.intent == AcademicIntent.UNKNOWN and result.fallback_message:
+            response = self._response("unavailable", result.fallback_message[:400])
             await self._remember(identity, memory, response, now, result)
             return response
         if context is not None:
@@ -969,6 +998,21 @@ class AgentOrchestrator:
             message=response.message[:400],
             created_at=now,
         ))
+        source_message_id = _SOURCE_MESSAGE_ID.get()
+        if source_message_id:
+            memory.processed_messages = [
+                item for item in memory.processed_messages
+                if item.get("message_id") != source_message_id
+            ]
+            memory.processed_messages.append({
+                "message_id": source_message_id,
+                # Tool result payloads may contain academic details. The WhatsApp
+                # adapter formats those on the original pass; only the bounded
+                # user-facing response is needed for retry recovery.
+                "response": response.model_dump(mode="json", exclude={"result_data"}),
+                "created_at": now.isoformat(),
+            })
+            memory.processed_messages = memory.processed_messages[-12:]
         if response.status == "tool_result" and response.tool_name in {"complete_task", "update_task", "delete_task"}:
             # The memory only stores references previously authorized by context resolution.
             if memory.pending_operation and memory.pending_operation.arguments.get("reference"):

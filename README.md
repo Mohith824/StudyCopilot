@@ -525,3 +525,48 @@ python scripts/test_adaptive_learning.py --mongo-test-db studypilot_phase7d_test
 ```
 
 Recommendations currently have no conversational feedback commands or user-facing API; the validated internal feedback service is ready for an authenticated interface. Current recommendation ranking uses fixed documented weights and does not learn model parameters. Duration calibration depends on explicitly logged completed-session durations; with limited or missing history, the original deterministic schedule is used.
+
+### WhatsApp academic-agent integration (Phase 8A)
+
+The existing incoming worker now composes `AcademicAgentFactory` behind the existing webhook and durable message pipeline. The webhook still only authenticates, validates account scope, and persists events. The incoming worker identifies the sender again at processing time; only a currently verified identity can reach the agent or read student-owned context. Unknown senders remain in the existing registration flow, and an existing phone-number profile match without verified linkage receives no academic data. STOP and START are handled before agent dispatch, opt-out is checked before any agent call, and CANCEL/RESTART/CONFIRM remain deterministic commands inside the orchestrator.
+
+Agent conversation state uses the persistent, bounded `student_agent_memory` store and a hash of the WhatsApp business account, receiving phone ID, scoped sender identity, and verified student. Clarifications and confirmation grants therefore remain scoped through worker restarts. Confirmed mutations retain the existing operation ID and tool-level idempotency. A bounded receipt keyed by the real incoming WhatsApp message ID is persisted with the agent state, so a worker retry can return the prior response rather than consume a confirmation twice. Replies are inserted into the existing durable outgoing outbox with the original incoming message ID; the outbox and outgoing worker keep the existing recipient, identity, allowlist, opt-out, template/window, synthetic-source, and live-delivery checks.
+
+Agent routing and provider data use are separate gates:
+
+- `WHATSAPP_AGENT_ENABLED=false` leaves the production worker on its prior registration and deterministic system-command path.
+- `WHATSAPP_AGENT_EXTERNAL_AI_ENABLED=false` prevents non-synthetic WhatsApp text from reaching Gemini even when `AI_ENABLED=true`. Synthetic smoke tests can still inject mock classifiers and synthetic prompts.
+- Enabling external WhatsApp AI requires the agent gate, a live runtime, complete AI provider configuration, and `AI_TEST_MODE=false`. Those settings are not approval to use a provider. Before enabling, review provider data-handling terms, permitted use, retention/training behavior, regional processing, student notice/consent, institutional policy, and applicable privacy obligations. No real WhatsApp or student data was sent to Gemini during Phase 8A.
+
+`AI_ENABLED` controls provider availability, not permission to transmit WhatsApp content. Do not set the external-data gate until that review is complete. With external classification unavailable, exact deterministic read commands remain available for `TASKS`, `ASSIGNMENTS`, `EXAMS`, `PROGRESS` (or `DAILY PROGRESS` / `MONTHLY PROGRESS`), and `REMINDERS`; these call the same validated owner-scoped read tools without an LLM. `HELP`, `STOP`, `START`, registration commands, cancellation, and confirmation are also deterministic. Mutating academic tool calls still require the existing argument-bound, student-bound, expiring confirmation.
+
+Verified users can use `MEMORY` / `MEMORY VIEW`, `MEMORY CORRECT <memory-id> value=<text>`, `MEMORY CORRECT <memory-id> subject=<text>`, `MEMORY CORRECT <memory-id> duration_minutes=<minutes>`, and `MEMORY DELETE <memory-id>`. Recommendation controls are `RECOMMENDATIONS` and `RECOMMENDATION <recommendation-id> ACCEPT|DISMISS|CORRECT <assumption>`. Feedback uses the existing validated, student-scoped services; accepting a recommendation does not complete a task. IDs are opaque service-issued references, not authorization. All actions are refused without current verified identity.
+
+Runtime processes remain separate; Phase 8A adds no service:
+
+```powershell
+uvicorn app.main:app --host 127.0.0.1 --port 8000
+uvicorn app.webhook_main:app --host 0.0.0.0 --port 8001
+python -m app.workers.whatsapp_worker
+python -m app.workers.whatsapp_outgoing_worker
+python -m app.workers.scheduler_worker
+```
+
+The public webhook process still exposes only the webhook route. Do not expose the main backend's unauthenticated student CRUD API publicly. Outgoing delivery remains disabled by default; Phase 8A does not send Meta requests, create a tunnel, deploy, or enable live delivery.
+
+Offline checks and the synthetic end-to-end suite:
+
+```powershell
+python -m pytest -q
+python scripts/test_end_to_end.py --offline --debug
+python -m pip check
+git diff --check
+```
+
+The smoke suite uses synthetic data and mocked identity/agent/provider boundaries; it never contacts Meta or Gemini. An optional MongoDB check requires a separately named database containing `test`, `dev`, or `sandbox`, different from `MONGODB_DB_NAME`, plus `--confirm` and exact interactive confirmation. Connection and server-selection timeouts are each at least 15 seconds. It writes only an owner-marked document in `phase8_end_to_end_fixtures` and removes only that exact synthetic marker. It does not run the application against student records or enable live outbound delivery:
+
+```powershell
+python scripts/test_end_to_end.py --mongo-test-db studypilot_phase8a_test --confirm --debug
+```
+
+This checkpoint does not run live registration or academic journeys against Atlas, approve real student data for Gemini, or enable WhatsApp delivery. Full privacy review, live identity-link verification, template approval, operator observability, and production deployment remain outside this checkpoint.

@@ -528,6 +528,28 @@ async def test_external_provider_requires_explicit_synthetic_input_marker():
 
 
 @pytest.mark.anyio
+async def test_ai_enabled_alone_never_sends_whatsapp_text_to_provider():
+    factory_calls = []
+
+    def factory(config):
+        factory_calls.append(config)
+        return FakeProvider(AcademicIntentResult(intent=AcademicIntent.LIST_TASKS))
+
+    classifier = AcademicIntentClassifier(
+        config=enabled_settings(ai_test_mode=True, whatsapp_agent_enabled=True),
+        provider_factory=factory,
+    )
+    result = await classifier.classify(
+        "synthetic-looking but real WhatsApp text",
+        synthetic_input=False,
+        external_data_authorized=False,
+    )
+
+    assert result.classification_source == "offline_fallback"
+    assert factory_calls == []
+
+
+@pytest.mark.anyio
 async def test_invalid_timezone_and_naive_reference_clock_clarify():
     provider = FakeProvider()
     classifier = AcademicIntentClassifier(provider, config=enabled_settings())

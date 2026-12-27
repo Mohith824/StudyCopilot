@@ -402,6 +402,39 @@ async def test_concurrent_confirmation_consumes_bound_operation_once():
 
 
 @pytest.mark.anyio
+async def test_durable_message_receipt_recovers_confirm_reply_after_agent_restart():
+    calls = []
+    classifier = FakeClassifier(AcademicIntentResult(
+        intent=AcademicIntent.ADD_ASSIGNMENT,
+        entities=AcademicEntities(subject="AI", assignment_title="AI coursework"),
+    ))
+    memory = InMemoryAgentMemoryStore()
+    dispatcher = ToolDispatcher(assignment_mock_registry(calls))
+    identity = verified_identity()
+    first_agent = AgentOrchestrator(
+        classifier, dispatcher, context_provider=FakeContextProvider(synthetic_context()), memory_store=memory,
+    )
+    prepared = await first_agent.handle("Add AI coursework", identity=identity, synthetic_input=True)
+    assert prepared.status == "confirmation_required"
+    completed = await first_agent.handle(
+        "CONFIRM", identity=identity, synthetic_input=True, source_message_id="wamid-confirm-1",
+    )
+    assert completed.status == "tool_result"
+    assert len(calls) == 1
+
+    restarted_agent = AgentOrchestrator(
+        classifier, dispatcher, context_provider=FakeContextProvider(synthetic_context()), memory_store=memory,
+    )
+    replay = await restarted_agent.handle(
+        "CONFIRM", identity=identity, synthetic_input=True, source_message_id="wamid-confirm-1",
+    )
+    assert replay.status == completed.status
+    assert replay.message == completed.message
+    assert replay.tool_name == completed.tool_name
+    assert len(calls) == 1
+
+
+@pytest.mark.anyio
 async def test_context_reference_resolution_refuses_ambiguous_and_model_generated_ids():
     tasks = [
         AcademicContextRecord(reference="Read chapter", title="Read chapter"),

@@ -404,6 +404,9 @@ class AgentConversationMemory(AgentSchema):
     turns: list[AgentTurn] = Field(default_factory=list, max_length=6)
     pending_operation: PendingAgentOperation | None = None
     last_referenced_task: str | None = None
+    # Bounded per-incoming-message receipts let a worker retry retrieve the
+    # already-generated response instead of advancing an action twice.
+    processed_messages: list[dict[str, object]] = Field(default_factory=list, max_length=12)
     updated_at: datetime
     state_version: int = Field(default=0, ge=0)
 
@@ -422,7 +425,7 @@ class AgentResponse(AgentSchema):
     ]
     intent: str | None = None
     tool_name: str | None = None
-    message: str = Field(min_length=1, max_length=500)
+    message: str = Field(min_length=1, max_length=4096)
     action_ready: bool = False
     clarification_needed: bool = False
     missing_information: list[str] = Field(default_factory=list, max_length=12)
