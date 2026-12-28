@@ -6,16 +6,34 @@ Students often manage study tasks and schedules across disconnected tools. Study
 ## Objectives
 Build a maintainable, code-based student productivity agent and learn the software development workflow.
 
-## Proposed features
-Study planning, task management, reminders, and conversational assistance.
+## Implemented capabilities
+The repository includes student profile CRUD for private/local use, WhatsApp webhook intake and durable workers, verified identity linkage, an internal academic agent, academic records, deterministic study planning, reminders and summaries, student memory, progress analytics, and adaptive scheduling. Runtime processes and external integrations remain independently gated.
 
-## Planned technology stack
-FastAPI, Gemini, LangGraph, MongoDB, WhatsApp Cloud API, Trello, and a persistent scheduling mechanism.
+## Technology stack
+Python 3.13, FastAPI, Pydantic Settings, asynchronous PyMongo, MongoDB Atlas, HTTPX, the Google GenAI SDK behind a provider-neutral interface, and Pytest. There is no LangGraph or Trello runtime dependency.
 
 ## Current development status
-Phase 3E.1: optional asynchronous MongoDB connection, local student profile CRUD API, isolated WhatsApp webhook intake, durable incoming message storage, a separately launched worker, internal student profile matching, and persistent conversation state primitives. Student endpoints are for local development and must not be publicly exposed before authentication and authorization are implemented.
+Phase 8B: feature-complete integration with security and deployment preparation. Offline tests and local smoke tests do not establish production readiness. Student endpoints remain unauthenticated and must stay private. WhatsApp live delivery and external Gemini use are disabled by default; provider eligibility, privacy review, consent and production operations still require separate verification.
 
-StudyPilot is an academic project exploring how an AI assistant can help students organize their productivity. WhatsApp platform eligibility and message template restrictions are deployment considerations; approval must not be assumed.
+StudyPilot is an academic project exploring how an assistant can help students organize their productivity. Provider eligibility and platform approval must not be assumed.
+
+## Phase 8B documentation
+
+- [Documentation index](docs/README.md)
+- [Architecture and process boundaries](docs/ARCHITECTURE.md)
+- [Academic tools, planning, adaptive formulas and metrics](docs/ACADEMIC_SYSTEM.md)
+- [Security and provider privacy requirements](docs/SECURITY_PRIVACY.md)
+- [Installation, configuration and runtime operations](docs/OPERATIONS.md)
+- [Deployment preparation](docs/OPERATIONS.md#deployment-preparation)
+- [Controlled demonstration checklist](docs/LIVE_DEMO_CHECKLIST.md)
+- [Known limitations and roadmap](docs/LIMITATIONS.md)
+
+The readiness script checks local configuration without sending messages or contacting Gemini. MongoDB connectivity is only checked when explicitly requested:
+
+```powershell
+python scripts/check_readiness.py --configuration-only
+python scripts/check_readiness.py --check-mongodb
+```
 
 ## Local development (Windows PowerShell)
 
@@ -103,7 +121,7 @@ The tests use an in-memory repository and do not modify Atlas or student records
 
 ## Outgoing WhatsApp messaging service (Phase 3C)
 
-`WhatsAppMessagingService` sends text or approved template messages through the Graph API endpoint constructed from `WHATSAPP_API_VERSION` and `WHATSAPP_PHONE_NUMBER_ID`. It uses `WHATSAPP_ACCESS_TOKEN` as a bearer header, a 10-second HTTPX timeout, and returns the first accepted message ID. It is a service only; there is no public send-message route and incoming webhook events are not connected to it.
+`WhatsAppMessagingService` sends text or approved template messages through the Graph API endpoint constructed from `WHATSAPP_API_VERSION` and `WHATSAPP_PHONE_NUMBER_ID`. It uses `WHATSAPP_ACCESS_TOKEN` as a bearer header, a 10-second HTTPX timeout, and returns the first accepted message ID. `WHATSAPP_HTTPX_TRUST_ENV=false` explicitly disables environment proxy discovery by default; TLS verification remains enabled. Rejected responses retain only HTTP status and numeric Meta error code/subcode for sanitized worker diagnostics. It is a service only; there is no public send-message route and incoming webhook events are not connected to it.
 
 Run mocked messaging tests with:
 
@@ -122,6 +140,12 @@ Replace both example arguments with your approved template and test recipient. T
 The service accepts plain text through `send_text`, but WhatsApp's customer service window limits when free-form messages may be sent. Under the current Business Messaging Policy, a business may reply without a template while the 24-hour customer service window is open; outside that window, only approved Message Templates may be sent. Recipients must opt in to subsequent messages. Check Meta's [WhatsApp Business Messaging Policy](https://whatsappbusiness.com/policy/) and current template status before sending. The endpoint's acceptance response does not mean a message was delivered; delivery status arrives separately by webhook.
 
 Timeouts and network errors are surfaced as uncertain outcomes and are never automatically retried, since Meta may have accepted a request before the connection failed. Rate limits, token failures, invalid recipient errors, other API failures, and malformed success responses have distinct safe error types. The service does not log request bodies, credentials, or phone numbers. Durable event storage and duplicate-message protection must be implemented before using incoming events to trigger replies or registration actions.
+
+For a one-record authorization diagnostic, `scripts/diagnose_whatsapp_help.py` requires a fresh (15-minute), authenticated, non-synthetic `HELP` source and its pending, never-attempted outbox reply. It requires a live-mode isolated test/dev database, exactly one recipient in the approved allowlist, disabled live gates before starting, `--confirm`, and the exact interactive phrase shown by the script. It uses `WhatsAppOutgoingMessageService` and atomically claims only that record; it does not inspect or resend failed/uncertain rows. The script enables delivery only in a temporary in-process settings copy, then restores the original disabled settings. It prints only sanitized Meta message/details, status, numeric code/subcode and trace ID. It does not modify `.env`.
+
+```powershell
+python scripts/diagnose_whatsapp_help.py --outgoing-message-id <fresh-outgoing-record-id> --confirm
+```
 
 Example payload shape (IDs and content are synthetic):
 

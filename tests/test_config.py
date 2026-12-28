@@ -10,6 +10,7 @@ def test_whatsapp_configuration_missing_is_not_ready() -> None:
     config = Settings(_env_file=None)
 
     assert config.whatsapp_configuration_ready() is False
+    assert config.whatsapp_httpx_trust_env is False
 
 
 def test_whatsapp_configuration_partial_is_not_ready() -> None:
@@ -47,6 +48,8 @@ def test_ai_is_disabled_and_test_isolation_is_default():
     assert config.ai_test_mode is True
     assert config.ai_configuration_ready() is False
     assert config.gemini_model == "gemini-3.5-flash-lite"
+    assert config.ai_api_client_age_eligible is False
+    assert config.ai_external_data_reviewed is False
 
 
 def test_ai_key_is_secret_and_configuration_readiness_is_not_a_connection_check():
@@ -82,3 +85,21 @@ def test_external_whatsapp_ai_requires_all_independent_live_gates():
             ai_test_mode=True,
             gemini_api_key="synthetic-key",
         )
+
+    base = {
+        "_env_file": None,
+        "whatsapp_agent_enabled": True,
+        "whatsapp_agent_external_ai_enabled": True,
+        "whatsapp_runtime_environment": "live",
+        "whatsapp_outgoing_test_mode": False,
+        "ai_enabled": True,
+        "ai_test_mode": False,
+        "gemini_api_key": "synthetic-key",
+    }
+    with pytest.raises(ValueError, match="age eligibility"):
+        Settings(**base)
+    with pytest.raises(ValueError, match="provider data-use and privacy review"):
+        Settings(**base, ai_api_client_age_eligible=True)
+    reviewed_values = {**base, "ai_api_client_age_eligible": True, "ai_external_data_reviewed": True}
+    reviewed = Settings(**reviewed_values)
+    assert reviewed.whatsapp_agent_external_ai_enabled is True

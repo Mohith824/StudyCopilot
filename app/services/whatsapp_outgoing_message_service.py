@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 from datetime import time as local_time
+import logging
 from zoneinfo import ZoneInfo
 
 from app.config import Settings, settings
@@ -22,7 +23,25 @@ from app.services.whatsapp_messaging_service import (
     WhatsAppRequestTimeoutError,
     WhatsAppUnexpectedResponseError,
     WhatsAppNetworkError,
+    WhatsAppPermissionError,
 )
+
+logger = logging.getLogger(__name__)
+
+
+def _provider_diagnostic_args(error) -> dict[str, int | None]:
+    return {
+        "http_status": error.http_status,
+        "meta_error_code": error.meta_error_code,
+        "meta_error_subcode": error.meta_error_subcode,
+    }
+
+
+def _log_provider_rejection(error) -> None:
+    logger.warning(
+        "WhatsApp outgoing request failure (category=%s http_status=%s meta_error_code=%s meta_error_subcode=%s)",
+        type(error).__name__, error.http_status, error.meta_error_code, error.meta_error_subcode,
+    )
 
 
 class WhatsAppOutgoingMessageService:
@@ -67,6 +86,22 @@ class WhatsAppOutgoingMessageService:
         )
         if claimed is None:
             return False
+        return await self._process_claimed(claimed, now)
+
+    async def process_fresh_pending_message(self, outgoing_message_id: str, *, now: datetime | None = None) -> bool:
+        """Atomically dispatch one never-attempted pending row without queue-wide maintenance."""
+        now = now or datetime.now(timezone.utc)
+        claimed = await self.outgoing.claim_fresh_pending_by_id(
+            outgoing_message_id,
+            self.worker_id,
+            lease_seconds=self.config.whatsapp_outgoing_worker_lease_seconds,
+            now=now,
+        )
+        if claimed is None:
+            return False
+        return await self._process_claimed(claimed, now)
+
+    async def _process_claimed(self, claimed: dict, now: datetime) -> bool:
         from app.schemas.whatsapp_outgoing_message import WhatsAppOutgoingMessage
 
         message = WhatsAppOutgoingMessage.model_validate(claimed)
@@ -92,10 +127,12 @@ class WhatsAppOutgoingMessageService:
                 )
             else:
                 meta_message_id = await self.messaging.send_text(recipient, message.reply_content)
-        except WhatsAppRateLimitError:
+        except WhatsAppRateLimitError as exc:
+            _log_provider_rejection(exc)
             if message.attempt_count >= self.config.whatsapp_outgoing_worker_max_attempts:
                 await self.outgoing.mark_terminal(
-                    message.outgoing_message_id, token, "failed", "rate_limit_exhausted", now=now
+                    message.outgoing_message_id, token, "failed", "rate_limit_exhausted", now=now,
+                    **_provider_diagnostic_args(exc),
                 )
             else:
                 delay = min(
@@ -108,6 +145,7 @@ class WhatsAppOutgoingMessageService:
                     delay_seconds=delay,
                     error_code="rate_limited",
                     now=now,
+                    **_provider_diagnostic_args(exc),
                 )
             return True
         except (WhatsAppRequestTimeoutError, WhatsAppNetworkError, WhatsAppUnexpectedResponseError):
@@ -115,9 +153,14 @@ class WhatsAppOutgoingMessageService:
                 message.outgoing_message_id, token, "delivery_uncertain", "acceptance_uncertain", now=now
             )
             return True
-        except (WhatsAppAuthenticationError, WhatsAppConfigurationError, WhatsAppInvalidRecipientError, WhatsAppAPIError):
+        except (
+            WhatsAppAuthenticationError, WhatsAppPermissionError, WhatsAppConfigurationError,
+            WhatsAppInvalidRecipientError, WhatsAppAPIError,
+        ) as exc:
+            _log_provider_rejection(exc)
             await self.outgoing.mark_terminal(
-                message.outgoing_message_id, token, "failed", "meta_request_rejected", now=now
+                message.outgoing_message_id, token, "failed", "meta_request_rejected", now=now,
+                **_provider_diagnostic_args(exc),
             )
             return True
         except Exception:

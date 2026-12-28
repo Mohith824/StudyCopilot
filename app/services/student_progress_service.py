@@ -17,7 +17,7 @@ class StudentProgressService:
         if period not in {"daily", "weekly", "monthly"}:
             raise ValueError("period must be daily, weekly, or monthly")
         student, tasks, assignments, plan_docs = await self.repository.load(student_id)
-        zone_name = student.get("timezone", "Asia/Kolkata")
+        zone_name = student.get("timezone") or "Asia/Kolkata"
         zone = ZoneInfo(zone_name)
         now = self.clock().astimezone(timezone.utc)
         today = now.astimezone(zone).date()
@@ -106,7 +106,7 @@ class StudentProgressService:
         if not 1 <= days <= 3650:
             raise ValueError("completion observation window is invalid")
         student, tasks, assignments, _plans = await self.repository.load(student_id)
-        zone = ZoneInfo(student.get("timezone", "Asia/Kolkata"))
+        zone = ZoneInfo(student.get("timezone") or "Asia/Kolkata")
         today = self.clock().astimezone(zone).date()
         start = today - timedelta(days=days)
         rows = [row for row in [*tasks, *assignments] if not row.is_deleted and row.due_date
@@ -132,16 +132,58 @@ def _period_bounds(period: str, today: date):
 
 def _unique_sessions(documents):
     found = {}
+    rank = {}
     for doc in documents:
         current = doc.get("current", {}) or {}
         for row in current.get("sessions", []):
             if row.get("session_id"):
                 found[row["session_id"]] = row
+                rank[row["session_id"]] = (1, _session_plan_time(current), row["session_id"])
         for historical in doc.get("history", []):
             for row in historical.get("sessions", []):
                 if row.get("session_id"):
-                    found.setdefault(row["session_id"], row)
-    return list(found.values())
+                    if row["session_id"] not in found:
+                        found[row["session_id"]] = row
+                        rank[row["session_id"]] = (0, _session_plan_time(historical), row["session_id"])
+                    elif row.get("state") == "completed" and found[row["session_id"]].get("state") != "completed":
+                        # A completed historical copy is durable activity even
+                        # if a malformed/replanned current copy has gone pending.
+                        found[row["session_id"]] = row
+                        rank[row["session_id"]] = (0, _session_plan_time(historical), row["session_id"])
+
+    # Replanning across daily and weekly documents can assign a fresh session
+    # ID to the same source at the same scheduled start. Keep the newest active
+    # version of that slot. Completed records remain independent history entries
+    # so recorded study activity is never erased by a later plan.
+    active_slots = {}
+    completed = []
+    completed_slots = {
+        (row["source_record_id"], starts_at)
+        for row in found.values()
+        if row.get("state") == "completed" and row.get("source_record_id")
+        and (starts_at := _aware(row.get("starts_at"))) is not None
+    }
+    for session_id, row in found.items():
+        if row.get("state") == "completed":
+            completed.append(row)
+            continue
+        source = row.get("source_record_id")
+        starts_at = _aware(row.get("starts_at"))
+        if not source or starts_at is None:
+            active_slots[("session", session_id)] = row
+            continue
+        key = (source, starts_at)
+        if key in completed_slots:
+            continue
+        previous = active_slots.get(key)
+        if previous is None or rank.get(session_id, (0, "", session_id)) > rank.get(previous.get("session_id"), (0, "", previous.get("session_id", ""))):
+            active_slots[key] = row
+    return [*active_slots.values(), *completed]
+
+
+def _session_plan_time(plan):
+    generated = _aware(plan.get("generated_at")) if isinstance(plan, dict) else None
+    return generated.isoformat() if generated is not None else ""
 
 
 def _aware(value):

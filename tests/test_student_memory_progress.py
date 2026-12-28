@@ -1,6 +1,6 @@
 from datetime import date, datetime, timedelta, timezone
 import pytest
-from bson import ObjectId
+from bson import BSON, ObjectId
 from pydantic import ValidationError
 
 from app.ai.academic_tools import create_academic_tool_registry
@@ -8,7 +8,7 @@ from app.ai.tool_registry import ToolDispatcher, ToolExecutionContext
 from app.schemas.academic import AcademicRecordResponse
 from app.schemas.ai_agent import ProgressArgs
 from app.schemas.student_memory import StudentMemoryCreate
-from app.schemas.ai_agent import AgentConversationMemory, PendingAgentOperation
+from app.schemas.ai_agent import AgentConversationMemory, PendingAgentOperation, PendingStudyPlanOffer
 from app.services.student_memory_service import StudentMemoryService
 from app.services.student_progress_service import StudentProgressService
 from app.services.mongo_agent_memory_store import MongoAgentMemoryStore
@@ -129,6 +129,65 @@ async def test_mongo_agent_memory_store_persists_pending_clarification_across_re
 
 
 @pytest.mark.anyio
+async def test_mongo_agent_store_serializes_plan_offer_as_bson_and_round_trips_expiration():
+    class BsonCollection:
+        def __init__(self): self.document = None
+        async def insert_one(self, document):
+            # Encode the exact final payload received by the repository's
+            # Mongo collection, including owner, scope, state version and TTL.
+            BSON.encode(document)
+            self.document = dict(document)
+            return type("InsertResult", (), {"inserted_id": ObjectId()})()
+        async def find_one(self, selector):
+            if self.document and all(self.document.get(key) == value for key, value in selector.items()):
+                return self.document
+            return None
+
+    class BsonDatabase:
+        def __init__(self): self.collections = {}
+        def __getitem__(self, name):
+            return self.collections.setdefault(name, BsonCollection())
+
+    database = BsonDatabase()
+    repository = StudentMemoryRepository(database)
+    store = MongoAgentMemoryStore(repository, clock=lambda: NOW)
+    offer = PendingStudyPlanOffer(
+        student_id=str(OWNER), available_minutes=60, study_date=date(2026, 12, 28),
+        expires_at=NOW + timedelta(minutes=5),
+    )
+    memory = AgentConversationMemory(
+        student_id=str(OWNER), updated_at=NOW, pending_plan_offer=offer,
+    )
+
+    await store.save("bson-plan-offer-scope", memory)
+    document = database["student_agent_memory"].document
+    assert isinstance(document["updated_at"], datetime)
+    assert isinstance(document["expires_at"], datetime)
+    assert isinstance(document["pending_plan_offer"]["expires_at"], datetime)
+    assert document["pending_plan_offer"]["study_date"] == "2026-12-28"
+
+    restarted = MongoAgentMemoryStore(repository, clock=lambda: NOW)
+    restored = await restarted.get("bson-plan-offer-scope", student_id=str(OWNER))
+    assert restored.pending_plan_offer.study_date == date(2026, 12, 28)
+    assert restored.pending_plan_offer.expires_at == offer.expires_at
+
+
+@pytest.mark.anyio
+async def test_progress_service_uses_default_timezone_for_mongo_profile_with_null_timezone():
+    profile = BSON(BSON.encode({"_id": OWNER, "timezone": None, "subjects": ["Synthetic AI"]})).decode()
+
+    class MongoShapedProgressRepository:
+        async def load(self, student_id):
+            assert student_id == str(OWNER)
+            return profile, [], [], []
+
+    service = StudentProgressService(None, None, None, clock=lambda: NOW)
+    service.repository = MongoShapedProgressRepository()
+    report = await service.report(str(OWNER), "daily", include_recommendations=False)
+    assert report.timezone == "Asia/Kolkata"
+
+
+@pytest.mark.anyio
 async def test_memory_creation_is_student_scoped_deduplicated_and_bounded():
     repo = MemoryRepo(); svc = memory_service(repo)
     fact = StudentMemoryCreate(kind="difficult_subject", value="Needs more practice", subject="Synthetic AI",
@@ -228,6 +287,67 @@ async def test_progress_daily_timezone_boundaries_task_rates_and_plan_history_de
     assert result.planned_study_minutes == 45 and result.actual_logged_study_minutes == 30
     assert result.completed_sessions == 1 and result.consistency_active_days == 1
     assert result.duration_comparisons[0].actual_logged_minutes == 30
+
+
+@pytest.mark.anyio
+async def test_weekly_progress_includes_other_local_week_days_but_not_superseded_overlapping_plan_slot():
+    today = datetime(2035, 2, 15, 4, 30, tzinfo=timezone.utc)  # Thursday 10:00 IST
+    today_slot = datetime(2035, 2, 15, 13, 0, tzinfo=timezone.utc)  # 18:30 IST
+    previous_day_slot = datetime(2035, 2, 14, 13, 0, tzinfo=timezone.utc)
+    old_daily = {"session_id": "old-copy", "source_record_id": "task-a", "subject": "Synthetic AI",
+        "starts_at": today_slot.isoformat(), "planned_duration_minutes": 40, "state": "pending"}
+    new_weekly = {**old_daily, "session_id": "new-copy", "planned_duration_minutes": 40}
+    more_today = [
+        {"session_id": "today-2", "source_record_id": "task-c", "subject": "Synthetic AI",
+         "starts_at": (today_slot+timedelta(hours=1)).isoformat(), "planned_duration_minutes": 40, "state": "pending"},
+        {"session_id": "today-3", "source_record_id": "task-d", "subject": "Synthetic AI",
+         "starts_at": (today_slot+timedelta(hours=2)).isoformat(), "planned_duration_minutes": 40, "state": "pending"},
+    ]
+    other_day = {"session_id": "other-day", "source_record_id": "task-b", "subject": "Synthetic AI",
+        "starts_at": previous_day_slot.isoformat(), "planned_duration_minutes": 120, "state": "pending"}
+    plans = Plans([
+        {"updated_at": today.isoformat(), "current": {"generated_at": (today-timedelta(hours=2)).isoformat(), "sessions": [old_daily]}, "history": []},
+        {"updated_at": today.isoformat(), "current": {"generated_at": today.isoformat(), "sessions": [new_weekly, other_day, *more_today]}, "history": []},
+    ])
+    service = StudentProgressService(Students(), Academics({"task": [], "assignment": []}), plans, clock=lambda: today)
+    daily = await service.report(str(OWNER), "daily")
+    weekly = await service.report(str(OWNER), "weekly")
+    assert daily.planned_study_minutes == 120
+    assert weekly.planned_study_minutes == 240
+    assert weekly.period_start == date(2035, 2, 12)
+
+
+@pytest.mark.anyio
+async def test_progress_keeps_completed_historical_session_when_new_plan_replaces_pending_copy():
+    completed_at = NOW - timedelta(minutes=5)
+    slot = (NOW-timedelta(minutes=30)).isoformat()
+    completed = {"session_id": "completed-v1", "source_record_id": "task-history", "subject": "Synthetic AI",
+        "starts_at": slot, "planned_duration_minutes": 40, "state": "completed", "completed_at": completed_at.isoformat(),
+        "actual_completed_minutes": 35}
+    replacement = {**completed, "session_id": "pending-v2", "state": "pending", "completed_at": None,
+        "actual_completed_minutes": None}
+    plans = Plans([{"current": {"generated_at": NOW.isoformat(), "sessions": [replacement]},
+                   "history": [{"generated_at": (NOW-timedelta(days=1)).isoformat(), "sessions": [completed]}]}])
+    service = StudentProgressService(Students(), Academics({"task": [], "assignment": []}), plans, clock=lambda: NOW)
+    result = await service.report(str(OWNER), "daily")
+    assert result.planned_study_minutes == 40
+    assert result.actual_logged_study_minutes == 35
+    assert result.completed_sessions == 1
+
+
+@pytest.mark.anyio
+async def test_progress_preserves_completed_history_when_same_session_id_is_pending_in_current_copy():
+    completed_at = NOW - timedelta(minutes=5)
+    completed = {"session_id": "same-session", "source_record_id": "task-history", "subject": "Synthetic AI",
+        "starts_at": (NOW-timedelta(minutes=30)).isoformat(), "planned_duration_minutes": 40,
+        "state": "completed", "completed_at": completed_at.isoformat(), "actual_completed_minutes": 35}
+    pending_copy = {**completed, "state": "pending", "completed_at": None, "actual_completed_minutes": None}
+    plans = Plans([{"current": {"generated_at": NOW.isoformat(), "sessions": [pending_copy]},
+                   "history": [{"generated_at": (NOW-timedelta(days=1)).isoformat(), "sessions": [completed]}]}])
+    result = await StudentProgressService(Students(), Academics({"task": [], "assignment": []}), plans,
+        clock=lambda: NOW).report(str(OWNER), "daily")
+    assert result.completed_sessions == 1
+    assert result.actual_logged_study_minutes == 35
 
 
 @pytest.mark.anyio

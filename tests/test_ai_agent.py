@@ -1,7 +1,7 @@
 """Offline, synthetic tests for the internal academic agent and tool boundary."""
 
 import asyncio
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 import pytest
 from pydantic import ValidationError
@@ -17,6 +17,7 @@ from app.ai.tool_registry import (
 )
 from app.schemas.ai_agent import (
     AgentIdentityContext,
+    AcademicRecord,
     AcademicContextRecord,
     AssignmentCreateArgs,
     AssignmentToolOutput,
@@ -25,6 +26,7 @@ from app.schemas.ai_agent import (
     StudyPlanGenerateArgs,
     StudyPlanToolOutput,
     TaskCreateArgs,
+    TaskListArgs,
     TaskToolOutput,
 )
 from app.schemas.ai_intent import AcademicEntities, AcademicIntent, AcademicIntentResult
@@ -90,10 +92,11 @@ def test_default_registry_contains_every_academic_tool_contract_and_intent_mappi
         "create_task", "list_tasks", "update_task", "complete_task", "delete_task",
         "add_assignment", "view_assignments", "update_assignment", "add_exam", "view_exams", "update_exam", "delete_exam",
         "generate_study_plan", "reschedule_study_plan", "set_reminder",
-        "view_reminders", "view_progress", "update_study_preferences",
+            "view_reminders", "view_progress", "update_study_preferences",
+            "view_study_sessions", "update_study_session",
     }
     assert set(registry.names()) == expected
-    assert set(registry.names()) == set(INTENT_TOOL_MAP.values())
+    assert set(registry.names()) == set(INTENT_TOOL_MAP.values()) | {"view_study_sessions", "update_study_session"}
     assert all(definition.handler is None for definition in registry.definitions())
     assert all(definition.mock_tool is False for definition in registry.definitions())
 
@@ -206,6 +209,26 @@ async def test_dispatcher_sanitizes_handler_failure_timeout_and_invalid_output()
         result = await dispatcher.dispatch(name, {"title": "Read notes"}, execution_context=security)
         assert result.output.status == "failed"
         assert "private record data" not in result.output.message
+
+
+@pytest.mark.anyio
+async def test_dispatcher_converts_known_session_domain_conflict_to_friendly_message():
+    class DomainConflict(Exception):
+        code = "session_not_started"
+
+    async def premature(_args, _context):
+        raise DomainConflict("private document detail")
+
+    registry = ToolRegistry()
+    registry.register(ToolDefinition("update_study_session", TaskCreateArgs, TaskToolOutput,
+                                     handler=premature, mock_tool=True))
+    result = await ToolDispatcher(registry).dispatch(
+        "update_study_session", {"title": "synthetic"},
+        execution_context=ToolExecutionContext("student-1", True, "operation"),
+    )
+    assert result.output.status == "failed"
+    assert "hasn't started yet" in result.output.message
+    assert "private document detail" not in result.output.message
 
 
 @pytest.mark.anyio
@@ -327,7 +350,7 @@ async def test_mock_mutation_requires_confirm_and_reports_success_only_from_tool
     calls = []
     classifier = FakeClassifier(AcademicIntentResult(
         intent=AcademicIntent.ADD_ASSIGNMENT,
-        entities=AcademicEntities(subject="AI", assignment_title="AI coursework", deadline_date=date(2026, 12, 30)),
+        entities=AcademicEntities(subject="AI", assignment_title="AI coursework", deadline_date=date(2026, 12, 30), duration_minutes=120),
     ))
     context = FakeContextProvider(synthetic_context())
     agent = AgentOrchestrator(
@@ -344,6 +367,61 @@ async def test_mock_mutation_requires_confirm_and_reports_success_only_from_tool
     assert confirmed.tool_status == "success"
     assert confirmed.message == "Assignment saved."
     assert len(calls) == 1
+
+
+@pytest.mark.anyio
+async def test_natural_confirmation_is_bound_to_existing_preview_and_cancel_leaves_records_untouched():
+    from app.services.whatsapp_academic_agent_service import WhatsAppAcademicAgentService
+
+    calls = []
+    result = AcademicIntentResult(
+        intent=AcademicIntent.ADD_ASSIGNMENT,
+        entities=AcademicEntities(subject="AI", assignment_title="AI coursework", deadline_date=date(2026, 12, 30), duration_minutes=120),
+    )
+    classifier = FakeClassifier(result, result)
+    agent = AgentOrchestrator(
+        classifier, ToolDispatcher(assignment_mock_registry(calls)),
+        context_provider=FakeContextProvider(synthetic_context()),
+    )
+    whatsapp = WhatsAppAcademicAgentService(agent)
+    identity = verified_identity()
+
+    preview = await whatsapp.handle("Add my AI coursework", identity=identity, synthetic_input=True)
+    assert preview.status == "confirmation_required"
+    assert "30 December 2026" in preview.message
+    assert "Estimated study time" in preview.message
+    assert calls == []
+
+    cancelled = await whatsapp.handle("Actually, never mind.", identity=identity, synthetic_input=True)
+    assert "cancelled" in cancelled.message.casefold()
+    assert calls == []
+
+    preview = await whatsapp.handle("Add my AI coursework", identity=identity, synthetic_input=True)
+    assert preview.status == "confirmation_required"
+    confirmed = await whatsapp.handle("Go ahead.", identity=identity, synthetic_input=True)
+    assert confirmed.tool_status == "success"
+    assert len(calls) == 1
+
+
+@pytest.mark.anyio
+async def test_greeting_help_and_out_of_scope_intents_get_natural_responses_without_mutation():
+    from app.ai.tool_registry import create_unavailable_tool_registry
+
+    classifier = FakeClassifier(
+        AcademicIntentResult(intent=AcademicIntent.GREETING),
+        AcademicIntentResult(intent=AcademicIntent.HELP),
+        AcademicIntentResult(intent=AcademicIntent.OUT_OF_SCOPE),
+    )
+    agent = AgentOrchestrator(classifier, ToolDispatcher(create_unavailable_tool_registry()))
+    identity = verified_identity()
+    greeting = await agent.handle("hello there", identity=identity, synthetic_input=True)
+    help_response = await agent.handle("show me what you can do", identity=identity, synthetic_input=True)
+    out_of_scope = await agent.handle("book me a flight", identity=identity, synthetic_input=True)
+    assert "Hi!" in greeting.message and "academic tasks" in greeting.message
+    assert "study plans" in help_response.message
+    assert "academic planning" in out_of_scope.message
+    assert all("request was classified" not in response.message.casefold()
+               for response in (greeting, help_response, out_of_scope))
 
 
 @pytest.mark.anyio
@@ -519,6 +597,82 @@ async def test_tomorrows_exam_reference_is_scoped_by_context_timezone_date():
     assert response.tool_status == "success"
     assert captured[0].from_date == date(2026, 12, 28)
     assert captured[0].to_date == date(2026, 12, 28)
+
+
+@pytest.mark.anyio
+async def test_what_about_tomorrow_reuses_only_the_prior_exam_view_and_student_timezone():
+    from app.schemas.ai_agent import ExamListArgs, ExamRecord, ExamToolOutput
+
+    captured = []
+
+    async def view_exams(args, _security):
+        captured.append(args)
+        return ExamToolOutput(status="success", message="Exam results loaded.", items=[ExamRecord(
+            reference="Vision final", name="Vision final", subject="Computer Vision",
+            exam_date=args.from_date or date(2027, 1, 1), timezone="Asia/Kolkata",
+        )])
+
+    registry = ToolRegistry()
+    registry.register(ToolDefinition("view_exams", ExamListArgs, ExamToolOutput, handler=view_exams, mock_tool=True))
+    classifier = FakeClassifier(AcademicIntentResult(intent=AcademicIntent.VIEW_EXAMS))
+    agent = AgentOrchestrator(
+        classifier, ToolDispatcher(registry), context_provider=FakeContextProvider(synthetic_context(timezone="Asia/Kolkata")),
+        memory_store=InMemoryAgentMemoryStore(ttl_seconds=4 * 86_400),
+        clock=lambda: datetime(2026, 12, 26, 20, 0, tzinfo=timezone.utc),
+    )
+    identity = verified_identity()
+    first = await agent.handle("Do I have exams coming up?", identity=identity, synthetic_input=True)
+    saved_memory = await agent.memory_store.get(agent._memory_key(identity), student_id=identity.student_id)
+    assert saved_memory.turns[-1].intent == AcademicIntent.VIEW_EXAMS.value
+    assert saved_memory.turns[-1].outcome == "tool_result"
+    followup = await agent.handle("What about tomorrow?", identity=identity, synthetic_input=True)
+    assert first.tool_status == "success" and followup.tool_status == "success"
+    assert len(captured) == 2
+    assert captured[1].from_date == date(2026, 12, 28)
+    assert captured[1].to_date == date(2026, 12, 28)
+    assert len(classifier.calls) == 1 and classifier.calls[0][0] == "Do I have exams coming up?"
+
+
+@pytest.mark.anyio
+async def test_which_one_is_more_urgent_uses_only_authorized_records_and_asks_on_tie():
+    due = date(2026, 12, 30)
+    records = [
+        AcademicContextRecord(reference="AI report", title="AI report", subject="Artificial Intelligence",
+            due_date=due, status="pending", priority="high", record_type="task"),
+        AcademicContextRecord(reference="Vision review", title="Vision review", subject="Computer Vision",
+            due_date=due + timedelta(days=1), status="pending", priority="medium", record_type="task"),
+    ]
+
+    async def list_tasks(_args, _security):
+        return TaskToolOutput(status="success", message="Found tasks.", items=[
+            AcademicRecord(reference=row.title, title=row.title, subject=row.subject,
+                due_date=row.due_date, status=row.status, priority=row.priority) for row in records
+        ])
+
+    registry = ToolRegistry()
+    registry.register(ToolDefinition("list_tasks", TaskListArgs, TaskToolOutput, handler=list_tasks, mock_tool=True))
+    classifier = FakeClassifier(AcademicIntentResult(intent=AcademicIntent.LIST_TASKS))
+    agent = AgentOrchestrator(classifier, ToolDispatcher(registry),
+        context_provider=FakeContextProvider(synthetic_context(tasks=records)))
+    identity = verified_identity()
+    await agent.handle("Show my tasks", identity=identity, synthetic_input=True)
+    response = await agent.handle("Which one is more urgent?", identity=identity, synthetic_input=True)
+    assert response.tool_status == "success"
+    assert "AI report" in response.message and "30 December 2026" in response.message
+    assert len(classifier.calls) == 1
+
+
+def test_exam_whatsapp_read_format_includes_student_local_clock_and_timezone():
+    from app.schemas.ai_agent import ExamRecord, ExamToolOutput
+    from app.services.whatsapp_academic_agent_service import WhatsAppAcademicAgentService
+
+    output = ExamToolOutput(status="success", message="Found 1 exam(s).", items=[ExamRecord(
+        reference="Vision final", name="Vision final", subject="Computer Vision",
+        exam_date=date(2027, 1, 6), exam_time=time(10, 0), timezone="Asia/Kolkata",
+    )])
+    message = WhatsAppAcademicAgentService._format_read_result("view_exams", output)
+    assert "Exam 06 January 2027" in message
+    assert "at 10:00 Asia/Kolkata" in message
 
 
 @pytest.mark.anyio

@@ -6,5 +6,6 @@ __pycache__/
 .coverage
 htmlcov/
 *.log
+.local-demo/
 .vscode/
 .idea/

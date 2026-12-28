@@ -26,6 +26,15 @@ from app.services.whatsapp_conversation_service import (
 )
 
 
+def _canonical_confirmation_command(text: str) -> str | None:
+    clean = " ".join((text or "").casefold().strip().rstrip("?.! ").split())
+    if clean in {"go ahead", "yes, go ahead", "yes go ahead", "yes, save it", "yes save it", "go ahead and save it"}:
+        return "CONFIRM"
+    if clean in {"no, cancel that", "no cancel that", "actually, never mind", "actually never mind", "never mind", "forget it", "don't save it", "do not save it"}:
+        return "CANCEL"
+    return None
+
+
 @dataclass(frozen=True)
 class RoutedIncomingMessage:
     identification: StudentIdentificationResult
@@ -156,8 +165,12 @@ class WhatsAppMessageRouterService:
                 verified=True,
                 student_id=identification.matched_student_id,
             )
+            # Route clear confirmations directly to the agent's existing
+            # pending-operation handler. That handler still checks owner,
+            # expiry, arguments, and idempotency before any mutation.
+            agent_text = _canonical_confirmation_command(text) or text
             agent_response = await self.agent.handle(
-                text,
+                agent_text,
                 identity=identity,
                 synthetic_input=False,
                 source_message_id=message.whatsapp_message_id,
@@ -188,14 +201,11 @@ class WhatsAppMessageRouterService:
                     text_reply += f" Support: {self.config.whatsapp_support_contact}."
             else:
                 if command == "HELP":
-                    text_reply = (
-                        "Welcome to StudyPilot. Study management features are coming soon. "
-                        "For help with your account, contact the approved support channel."
-                    )
+                    text_reply = "Your account is verified, but the academic assistant isn't available right now. Please try again later."
                     if self.config.whatsapp_support_contact:
                         text_reply += f" Support: {self.config.whatsapp_support_contact}."
                 else:
-                    text_reply = "Welcome to StudyPilot. Study management features are coming soon. Send HELP for information."
+                    text_reply = "Your account is verified, but the academic assistant isn't available right now. Send HELP for support information."
             return await self._queue_reply(
                 message,
                 identification,

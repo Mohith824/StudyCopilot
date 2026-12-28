@@ -1,6 +1,6 @@
 """Fail-closed routing integration tests with synthetic identities and providers."""
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import pytest
 
@@ -140,6 +140,67 @@ async def test_verified_identity_is_routed_through_scoped_agent_and_outbox():
 
 
 @pytest.mark.anyio
+async def test_end_to_end_whatsapp_natural_confirmation_and_cancellation_use_pending_operation_handler():
+    from app.ai.tool_registry import ToolDefinition, ToolDispatcher, ToolRegistry
+    from app.schemas.ai_agent import AssignmentCreateArgs, AssignmentToolOutput, StudentAgentContext
+    from app.schemas.ai_intent import AcademicEntities, AcademicIntent, AcademicIntentResult
+    from app.services.ai_agent_orchestrator import AgentOrchestrator, InMemoryAgentMemoryStore
+
+    class Classifier:
+        result = AcademicIntentResult(
+            intent=AcademicIntent.ADD_ASSIGNMENT,
+            entities=AcademicEntities(assignment_title="AI coursework", subject="AI"),
+        )
+        async def classify(self, *_args, **_kwargs): return self.result
+
+    class Context:
+        async def get_context(self, student_id):
+            return StudentAgentContext(student_id=student_id, subjects=["Artificial Intelligence"], timezone="Asia/Kolkata")
+
+    calls = []
+    async def add_assignment(args, _security):
+        calls.append(args.title)
+        return AssignmentToolOutput(status="success", message="Assignment saved.")
+
+    registry = ToolRegistry()
+    registry.register(ToolDefinition("add_assignment", AssignmentCreateArgs, AssignmentToolOutput,
+        handler=add_assignment, mutating=True, mock_tool=True))
+    agent = AgentOrchestrator(Classifier(), ToolDispatcher(registry), context_provider=Context(),
+                              memory_store=InMemoryAgentMemoryStore())
+    adapter = WhatsAppAcademicAgentService(agent)
+    router, _prefs, outgoing = setup_router(
+        identification=FakeIdentification(StudentIdentificationResult(
+            status="existing_student_profile_match", matched_student_id=STUDENT, linkage_status="verified")),
+        agent=adapter,
+    )
+
+    confirmations = ("Go ahead", "Yes, go ahead", "Yes, save it", "Go ahead and save it")
+    for index, phrase in enumerate(confirmations):
+        preview = await router.route_message(incoming("Add my AI coursework", message_id=f"wamid-preview-{index}"))
+        assert preview.routing_result.outcome == "reply"
+        assert "Here's the assignment I'm about to add:" in outgoing.messages[-1].reply_content
+        assert len(calls) == index
+        confirmed = await router.route_message(incoming(phrase, message_id=f"wamid-confirm-{index}"))
+        assert confirmed.routing_result.outcome == "reply"
+        assert len(calls) == index + 1, f"phrase {phrase!r} did not reach the pending operation handler"
+        assert "Assignment saved." in outgoing.messages[-1].reply_content
+        assert len(calls) == index + 1
+
+    for index, phrase in enumerate(("No, cancel that", "Actually, never mind")):
+        await router.route_message(incoming("Add my AI coursework", message_id=f"wamid-cancel-preview-{index}"))
+        cancelled = await router.route_message(incoming(phrase, message_id=f"wamid-cancel-{index}"))
+        assert cancelled.routing_result.outcome == "reply"
+        assert "cancelled" in outgoing.messages[-1].reply_content.casefold()
+        assert len(calls) == len(confirmations)
+
+    # With no pending operation, a phrase is still routed to the existing
+    # confirmation handler, which safely declines it without running a tool.
+    await router.route_message(incoming("Go ahead", message_id="wamid-no-pending-confirm"))
+    assert len(calls) == len(confirmations)
+    assert "nothing waiting" in outgoing.messages[-1].reply_content.casefold()
+
+
+@pytest.mark.anyio
 async def test_unverified_profile_never_reaches_agent_or_student_data():
     agent = FakeAgent()
     router, _, outgoing = setup_router(
@@ -171,7 +232,7 @@ async def test_agent_feature_gate_defaults_closed_even_with_agent_object():
     await router.route_message(incoming())
 
     assert agent.calls == []
-    assert "Study management features are coming soon" in outgoing.messages[0].reply_content
+    assert "academic assistant isn't available right now" in outgoing.messages[0].reply_content
 
 
 @pytest.mark.anyio
@@ -392,9 +453,9 @@ async def test_mutation_confirmation_reply_contains_validated_exact_arguments():
     response = await service.handle("Add a task", identity=identity)
 
     assert response.status == "confirmation_required"
-    assert "title: Read chapter" in response.message
-    assert "due date: 2026-12-30" in response.message
-    assert "reply CONFIRM" in response.message
+    assert "Title: Read chapter" in response.message
+    assert "Due: 30 December 2026" in response.message
+    assert "go ahead" in response.message
 
 
 @pytest.mark.anyio
@@ -406,7 +467,8 @@ async def test_agent_task_list_is_formatted_from_validated_tool_output():
                 tool_status="success", result_data={
                     "status": "success", "message": "Found 1 task(s).", "items": [
                         {"reference": "safe-ref", "title": "Read chapter", "subject": "Math",
-                         "due_date": "2026-12-30", "status": "pending"}
+                         "due_date": "2026-12-30", "status": "pending", "estimated_study_minutes": 120,
+                         "priority": "high"}
                     ]
                 },
             )
@@ -418,4 +480,98 @@ async def test_agent_task_list_is_formatted_from_validated_tool_output():
 
     assert "Read chapter" in response.message
     assert "Math" in response.message
-    assert "2026-12-30" in response.message
+    assert "30 December 2026" in response.message
+    assert "about 2 hours" in response.message
+    assert "High priority" in response.message
+
+
+@pytest.mark.anyio
+async def test_natural_recommendation_dismissal_uses_one_unambiguous_scoped_recommendation():
+    from datetime import datetime, timezone
+    from app.schemas.adaptive_learning import AcademicRecommendation, RecommendationEvidence
+    from app.services.ai_agent_orchestrator import AgentOrchestrator, InMemoryAgentMemoryStore
+
+    recommendation = AcademicRecommendation(
+        recommendation_id="internal-rec-id-1", recommendation_type="urgent_assignment",
+        suggested_action="Start the Computer Vision report before its deadline.",
+        explanation="A recorded deadline is approaching.",
+        evidence=[RecommendationEvidence(source_type="academic_record", reference="record-1", detail="Synthetic evidence")],
+        generated_at=datetime.now(timezone.utc), urgency_score=80, relevance_score=80, evidence_score=80,
+    )
+
+    class FeedbackRepository:
+        async def get(self, *_args):
+            return None
+
+    class RecommendationService:
+        feedback_repository = FeedbackRepository()
+        def __init__(self): self.saved = []; self.rows = [recommendation]
+        async def generate(self, *_args, **_kwargs): return self.rows
+        async def feedback(self, identity, value): self.saved.append((identity.student_id, value.action, value.recommendation_id))
+
+    class Agent:
+        recommendation_service = RecommendationService()
+        memory_store = InMemoryAgentMemoryStore()
+        _memory_key = staticmethod(AgentOrchestrator._memory_key)
+        async def handle(self, *_args, **_kwargs): raise AssertionError("natural recommendation feedback is local")
+
+    agent = Agent()
+    response = await WhatsAppAcademicAgentService(agent).handle(
+        "I don't want to follow that recommendation.",
+        identity=AgentIdentityContext(scope_key="scope", verified=True, student_id=STUDENT),
+    )
+    assert response.tool_status == "success"
+    assert "dismissed" in response.message.casefold()
+    assert "internal-rec-id-1" not in response.message
+    assert agent.recommendation_service.saved == [(STUDENT, "dismissed", "internal-rec-id-1")]
+    agent.recommendation_service.rows = [recommendation, recommendation.model_copy(update={
+        "recommendation_id": "internal-rec-id-2", "suggested_action": "Review the upcoming exam topics."
+    })]
+    ambiguous = await WhatsAppAcademicAgentService(agent).handle(
+        "I don't want to follow that recommendation.",
+        identity=AgentIdentityContext(scope_key="scope", verified=True, student_id=STUDENT),
+    )
+    assert ambiguous.status == "clarification"
+    assert "Which one" in ambiguous.message
+    assert len(agent.recommendation_service.saved) == 1
+    selected = await WhatsAppAcademicAgentService(agent).handle(
+        "the second one",
+        identity=AgentIdentityContext(scope_key="scope", verified=True, student_id=STUDENT),
+    )
+    assert selected.tool_status == "success"
+    assert agent.recommendation_service.saved[-1] == (STUDENT, "dismissed", "internal-rec-id-2")
+
+
+@pytest.mark.anyio
+async def test_natural_today_work_question_uses_student_local_date_and_read_only_tools():
+    from types import SimpleNamespace
+    from app.schemas.ai_agent import AcademicRecord, StudentAgentContext, TaskToolOutput
+
+    class Dispatcher:
+        def __init__(self): self.calls = []
+        async def dispatch(self, name, arguments, **_kwargs):
+            self.calls.append((name, arguments))
+            rows = [] if name == "view_assignments" else [AcademicRecord(
+                reference="Lab report", title="Lab report", subject="Computer Vision",
+                due_date=date(2035, 2, 2), status="pending", estimated_study_minutes=90,
+            )]
+            return SimpleNamespace(output=TaskToolOutput(status="success", message="Loaded.", items=rows))
+
+    class ContextProvider:
+        async def get_context(self, student_id):
+            return StudentAgentContext(student_id=student_id, timezone="Asia/Kolkata", subjects=["Computer Vision"])
+
+    class Agent:
+        dispatcher = Dispatcher()
+        context_provider = ContextProvider()
+        clock = staticmethod(lambda: datetime(2035, 2, 1, 20, 0, tzinfo=timezone.utc))
+
+    agent = Agent()
+    response = await WhatsAppAcademicAgentService(agent).handle(
+        "What do I need to finish today?",
+        identity=AgentIdentityContext(scope_key="scope", verified=True, student_id=STUDENT),
+    )
+    assert response.tool_status == "success"
+    assert "2 February 2035" in response.message
+    assert "Lab report" in response.message and "about 1 hour 30 min" in response.message
+    assert [args["due_from"] for _, args in agent.dispatcher.calls] == ["2035-02-02", "2035-02-02"]

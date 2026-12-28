@@ -138,6 +138,20 @@ async def test_exam_defaults_create_three_day_and_one_day_reminders():
 
 
 @pytest.mark.anyio
+async def test_exam_reminder_uses_student_local_wall_clock_as_the_correct_utc_instant():
+    exam = ExamResponse(id="exam-clock", student_id=str(OWNER), subject="Synthetic AI", title="Morning final",
+        exam_date=date(2035, 2, 5), exam_time=time(10, 0, tzinfo=timezone.utc), timezone="Asia/Kolkata",
+        syllabus_topics=[], estimated_preparation_minutes=60, preparation_status="in_progress",
+        days_remaining=3, created_at=NOW, updated_at=NOW)
+    store, jobs = ReminderStore(), Jobs()
+    await service(exams=Exams([exam]), store=store, jobs=jobs).reconcile_student(str(OWNER), jobs)
+    rows = sorted(store.docs.values(), key=lambda row: row["remind_at"])
+    event = next(row for row in rows if row["event_at"] is not None)
+    assert event["event_at"] == datetime(2035, 2, 5, 4, 30, tzinfo=timezone.utc)
+    assert rows[0]["remind_at"] == datetime(2035, 2, 2, 4, 30, tzinfo=timezone.utc)
+
+
+@pytest.mark.anyio
 async def test_reconcile_reads_iso_serialized_study_session_timestamps():
     start = datetime(2035, 2, 2, 10, 0, tzinfo=timezone.utc)
     plans = Plans([{"current": {"sessions": [{"session_id": "session-iso", "source_title": "Synthetic study",

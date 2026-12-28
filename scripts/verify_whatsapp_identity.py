@@ -85,8 +85,8 @@ async def async_main() -> None:
         raise SystemExit("MONGODB_URI must be configured for this local operator tool")
     client = AsyncMongoClient(
         settings.mongodb_uri,
-        serverSelectionTimeoutMS=3000,
-        connectTimeoutMS=3000,
+        serverSelectionTimeoutMS=15000,
+        connectTimeoutMS=15000,
         tz_aware=True,
     )
     try:

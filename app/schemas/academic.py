@@ -80,6 +80,14 @@ class ExamCreate(AcademicSchema):
     estimated_preparation_minutes: int | None = Field(default=None, ge=1, le=100_000)
     preparation_status: Literal["not_started", "in_progress", "ready"] = "not_started"
 
+    @field_validator("exam_time")
+    @classmethod
+    def local_wall_clock_time(cls, value: time | None) -> time | None:
+        # Exam dates and times are stored as student-local wall-clock values.
+        # Model/provider JSON may decorate an unqualified time with Z; that
+        # decoration is not an exam timezone and must not shift the clock.
+        return value.replace(tzinfo=None) if value is not None else None
+
 
 class ExamUpdate(AcademicSchema):
     subject: str | None = Field(default=None, min_length=1, max_length=120)
@@ -89,6 +97,11 @@ class ExamUpdate(AcademicSchema):
     syllabus_topics: list[str] | None = Field(default=None, max_length=100)
     estimated_preparation_minutes: int | None = Field(default=None, ge=1, le=100_000)
     preparation_status: Literal["not_started", "in_progress", "ready"] | None = None
+
+    @field_validator("exam_time")
+    @classmethod
+    def local_wall_clock_time(cls, value: time | None) -> time | None:
+        return value.replace(tzinfo=None) if value is not None else None
 
     @model_validator(mode="after")
     def require_change(self):
@@ -107,6 +120,7 @@ class ExamResponse(AcademicSchema):
     title: str
     exam_date: date
     exam_time: time | None = None
+    timezone: str = "Asia/Kolkata"
     syllabus_topics: list[str] = Field(default_factory=list)
     estimated_preparation_minutes: int | None = None
     preparation_status: Literal["not_started", "in_progress", "ready"]
@@ -114,6 +128,11 @@ class ExamResponse(AcademicSchema):
     created_at: datetime
     updated_at: datetime
     is_deleted: bool = False
+
+    @field_validator("exam_time")
+    @classmethod
+    def local_wall_clock_time(cls, value: time | None) -> time | None:
+        return value.replace(tzinfo=None) if value is not None else None
 
     @field_validator("created_at", "updated_at")
     @classmethod

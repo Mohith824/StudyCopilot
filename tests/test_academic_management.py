@@ -459,6 +459,24 @@ async def test_exam_date_only_timezone_days_remaining_filter_update_and_delete()
 
 
 @pytest.mark.anyio
+async def test_exam_clock_time_is_stored_as_student_local_wall_time_and_returned_with_timezone():
+    owner = student(timezone_name="Asia/Kolkata")
+    _, _, repo, _, service, _ = setup_services(owner)
+    exam = await service.add(
+        str(owner["_id"]),
+        ExamCreate(subject="Computer Vision", title="Vision exam", exam_date=date(2027, 1, 6),
+                   exam_time=time(10, 0, tzinfo=timezone.utc)),
+        "exam-local-time",
+    )
+    assert exam.exam_time == time(10, 0) and exam.exam_time.tzinfo is None
+    assert exam.timezone == "Asia/Kolkata"
+    assert repo.rows[0]["exam_time"] == "10:00:00"
+    assert await service.update(str(owner["_id"]), "Vision exam",
+                                ExamUpdate(exam_time=time(11, 30, tzinfo=timezone.utc)), "exam-local-update")
+    assert repo.rows[0]["exam_time"] == "11:30:00"
+
+
+@pytest.mark.anyio
 async def test_exam_upcoming_past_subject_and_date_range_filters():
     owner = student()
     _, _, _, _, service, _ = setup_services(owner)

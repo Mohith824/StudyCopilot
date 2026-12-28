@@ -40,6 +40,9 @@ class WhatsAppOutgoingMessage(BaseModel):
     next_retry_at: datetime | None = None
     meta_message_id: str | None = None
     sanitized_error_code: str | None = Field(default=None, max_length=64)
+    sanitized_http_status: int | None = Field(default=None, ge=100, le=599)
+    sanitized_meta_error_code: int | None = Field(default=None, ge=-(2**31), le=2**31 - 1)
+    sanitized_meta_error_subcode: int | None = Field(default=None, ge=-(2**31), le=2**31 - 1)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     dispatched_at: datetime | None = None

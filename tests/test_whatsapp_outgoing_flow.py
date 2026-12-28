@@ -13,7 +13,10 @@ from app.services.student_identification_service import StudentIdentificationRes
 from app.services.whatsapp_message_router_service import WhatsAppMessageRouterService
 from app.services.whatsapp_message_processing_service import WhatsAppMessageProcessingService
 from app.services.whatsapp_messaging_service import (
+    WhatsAppAPIError,
     WhatsAppAuthenticationError,
+    WhatsAppInvalidRecipientError,
+    WhatsAppPermissionError,
     WhatsAppRateLimitError,
     WhatsAppRequestTimeoutError,
 )
@@ -27,18 +30,35 @@ class FakeOutgoingRepository:
         self.accepted = None
         self.retry = None
         self.created = []
+        self.terminal_details = {}
+        self.maintenance_calls = 0
+        self.specific_claim_ids = []
 
     async def recover_expired_leases(self, **kwargs):
+        self.maintenance_calls += 1
         return 0
 
     async def reconcile_pending_delivery_status_events(self, **kwargs):
+        self.maintenance_calls += 1
         return 0
 
     async def claim_next(self, *args, **kwargs):
         return self.message.model_dump(mode="python")
 
+    async def claim_fresh_pending_by_id(self, outgoing_message_id, worker_id, **kwargs):
+        self.specific_claim_ids.append(outgoing_message_id)
+        if (outgoing_message_id != self.message.outgoing_message_id
+                or self.message.processing_status != "pending" or self.message.attempt_count != 0):
+            return None
+        self.message = self.message.model_copy(update={
+            "processing_status": "processing", "attempt_count": 1, "claim_token": "diagnostic-claim",
+            "lease_expires_at": kwargs["now"] + timedelta(seconds=kwargs["lease_seconds"]),
+        })
+        return self.message.model_dump(mode="python")
+
     async def mark_terminal(self, message_id, token, status, reason, **kwargs):
         self.terminal = (status, reason)
+        self.terminal_details = kwargs
         return True
 
     async def mark_accepted(self, message_id, token, meta_id, **kwargs):
@@ -471,14 +491,103 @@ async def test_rate_limit_is_scheduled_for_bounded_retry():
         outgoing,
         FakePreferences(),
         FakeIncoming(source_for(message)),
-        RaisingMessaging(WhatsAppRateLimitError("synthetic rate limit")),
+        RaisingMessaging(WhatsAppRateLimitError(
+            "synthetic rate limit", http_status=429, meta_error_code=4, meta_error_subcode=1200,
+        )),
         FakeIdentification(),
         config=enabled_live_config(),
     )
     await service.process_one()
     assert outgoing.retry is not None
     assert outgoing.retry["error_code"] == "rate_limited"
+    assert outgoing.retry["http_status"] == 429
+    assert outgoing.retry["meta_error_code"] == 4
+    assert outgoing.retry["meta_error_subcode"] == 1200
     assert outgoing.terminal is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "error",
+    [
+        WhatsAppAuthenticationError("safe", http_status=401, meta_error_code=190, meta_error_subcode=463),
+        WhatsAppPermissionError("safe", http_status=403, meta_error_code=200, meta_error_subcode=10),
+        WhatsAppInvalidRecipientError("safe", http_status=400, meta_error_code=131030, meta_error_subcode=2494010),
+        WhatsAppAPIError("safe", http_status=400, meta_error_code=999, meta_error_subcode=17),
+    ],
+)
+async def test_rejected_api_diagnostics_are_logged_and_persisted_without_message_data(error, caplog):
+    message = outgoing_message(reply_content="private student text")
+    outgoing = FakeOutgoingRepository(message)
+    service = WhatsAppOutgoingMessageService(
+        outgoing, FakePreferences(), FakeIncoming(source_for(message)), RaisingMessaging(error), FakeIdentification(),
+        config=enabled_live_config(),
+    )
+
+    assert await service.process_one()
+    assert outgoing.terminal == ("failed", "meta_request_rejected")
+    assert outgoing.terminal_details == {
+        "now": outgoing.terminal_details["now"],
+        "http_status": error.http_status,
+        "meta_error_code": error.meta_error_code,
+        "meta_error_subcode": error.meta_error_subcode,
+    }
+    assert f"http_status={error.http_status}" in caplog.text
+    assert f"meta_error_code={error.meta_error_code}" in caplog.text
+    assert f"meta_error_subcode={error.meta_error_subcode}" in caplog.text
+    assert "private student text" not in caplog.text
+    assert "15550000001" not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_repository_persists_only_bounded_numeric_provider_diagnostics():
+    database = StatusMemoryDatabase()
+    repository = WhatsAppOutgoingMessageRepository(database)
+    message = outgoing_message()
+    document = message.model_dump(mode="python")
+    await database["whatsapp_outgoing_messages"].insert_one(document)
+
+    assert await repository.mark_terminal(
+        message.outgoing_message_id, "claim-test", "failed", "meta_request_rejected",
+        http_status=403, meta_error_code=200, meta_error_subcode=10,
+    )
+    saved = await database["whatsapp_outgoing_messages"].find_one({"outgoing_message_id": message.outgoing_message_id})
+    assert saved["sanitized_http_status"] == 403
+    assert saved["sanitized_meta_error_code"] == 200
+    assert saved["sanitized_meta_error_subcode"] == 10
+    assert "phone" not in str(saved.get("sanitized_error_code"))
+
+
+@pytest.mark.anyio
+async def test_specific_diagnostic_dispatch_claims_only_one_never_attempted_help_reply():
+    message = outgoing_message(
+        processing_status="pending", attempt_count=0, claim_token=None, lease_expires_at=None,
+        dispatched_at=None, reply_content="Generic HELP response",
+    )
+    outgoing = FakeOutgoingRepository(message)
+    service = WhatsAppOutgoingMessageService(
+        outgoing, FakePreferences(), FakeIncoming(source_for(message, text_content="HELP")),
+        FakeMessaging(), FakeIdentification(), config=enabled_live_config(),
+    )
+
+    assert await service.process_fresh_pending_message(message.outgoing_message_id)
+    assert outgoing.specific_claim_ids == [message.outgoing_message_id]
+    assert outgoing.maintenance_calls == 0
+    assert outgoing.accepted == "wamid-synthetic-accepted"
+
+
+@pytest.mark.anyio
+async def test_specific_diagnostic_dispatch_refuses_previously_attempted_record():
+    message = outgoing_message(processing_status="pending", attempt_count=1, claim_token=None, lease_expires_at=None)
+    outgoing = FakeOutgoingRepository(message)
+    service = WhatsAppOutgoingMessageService(
+        outgoing, FakePreferences(), FakeIncoming(source_for(message, text_content="HELP")),
+        FakeMessaging(), FakeIdentification(), config=enabled_live_config(),
+    )
+
+    assert not await service.process_fresh_pending_message(message.outgoing_message_id)
+    assert outgoing.accepted is None
+    assert outgoing.maintenance_calls == 0
 
 
 @pytest.mark.anyio

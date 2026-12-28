@@ -86,6 +86,11 @@ class ExamCreateArgs(AgentSchema):
     estimated_preparation_minutes: int | None = Field(default=None, ge=1, le=100_000)
     preparation_status: Literal["not_started", "in_progress", "ready"] = "not_started"
 
+    @field_validator("exam_time")
+    @classmethod
+    def student_local_exam_time(cls, value: time | None) -> time | None:
+        return value.replace(tzinfo=None) if value is not None else None
+
 
 class ExamUpdateArgs(AgentSchema):
     reference: str = Field(min_length=1, max_length=200)
@@ -96,6 +101,11 @@ class ExamUpdateArgs(AgentSchema):
     syllabus_topics: list[str] | None = Field(default=None, max_length=100)
     estimated_preparation_minutes: int | None = Field(default=None, ge=1, le=100_000)
     preparation_status: Literal["not_started", "in_progress", "ready"] | None = None
+
+    @field_validator("exam_time")
+    @classmethod
+    def student_local_exam_time(cls, value: time | None) -> time | None:
+        return value.replace(tzinfo=None) if value is not None else None
 
     @model_validator(mode="after")
     def has_update(self):
@@ -123,7 +133,7 @@ class ExamListArgs(AgentSchema):
 class StudyPlanGenerateArgs(AgentSchema):
     available_minutes: int = Field(ge=1, le=1440)
     study_date: date
-    subjects: list[str] = Field(min_length=1, max_length=30)
+    subjects: list[str] = Field(max_length=30)
     preferences: dict[str, str] = Field(default_factory=dict, max_length=20)
     period: Literal["daily", "weekly"] = "daily"
     priority_overrides: dict[str, Literal["low", "medium", "high"]] = Field(default_factory=dict, max_length=100)
@@ -213,6 +223,7 @@ class ExamRecord(AgentSchema):
     subject: str = Field(min_length=1, max_length=120)
     exam_date: date
     exam_time: time | None = None
+    timezone: str = "Asia/Kolkata"
     syllabus_topics: list[str] = Field(default_factory=list, max_length=100)
     estimated_preparation_minutes: int | None = None
     preparation_status: Literal["not_started", "in_progress", "ready"] = "not_started"
@@ -225,9 +236,11 @@ class ExamToolOutput(ToolOutput):
 
 
 class StudySession(AgentSchema):
-    subject: str = Field(min_length=1, max_length=120)
+    subject: str | None = Field(default=None, max_length=120)
+    activity: str = Field(min_length=1, max_length=200)
     starts_at: datetime
     duration_minutes: int = Field(ge=1, le=1440)
+    duration_is_estimated: bool = True
 
     @field_validator("starts_at")
     @classmethod
@@ -242,11 +255,71 @@ class StudyPlanToolOutput(ToolOutput):
     plan_id: str | None = None
     plan_version: int | None = None
     period: Literal["daily", "weekly"] | None = None
+    timezone: str = "UTC"
     unscheduled: list[dict[str, object]] = Field(default_factory=list, max_length=300)
     preview: bool = False
     adaptive_mode: Literal["baseline", "adapted"] = "baseline"
     adaptive_adjustments: list[AdaptiveAdjustment] = Field(default_factory=list, max_length=100)
     recommendations: list[AcademicRecommendation] = Field(default_factory=list, max_length=10)
+
+
+class StudySessionListArgs(AgentSchema):
+    from_date: date | None = None
+    to_date: date | None = None
+
+    @model_validator(mode="after")
+    def date_order(self):
+        if self.from_date and self.to_date and self.from_date > self.to_date:
+            raise ValueError("from_date must not be after to_date")
+        return self
+
+
+class StudySessionUpdateArgs(AgentSchema):
+    period: Literal["daily", "weekly"]
+    start_date: date
+    plan_version: int = Field(ge=1)
+    state_version: int = Field(ge=0)
+    session_id: str = Field(min_length=1, max_length=64)
+    new_state: Literal["completed", "skipped"]
+    actual_completed_minutes: int | None = Field(default=None, ge=0, le=1440)
+
+    @model_validator(mode="after")
+    def actual_duration_only_for_completion(self):
+        if self.actual_completed_minutes is not None and self.new_state != "completed":
+            raise ValueError("actual study duration is only valid when completing a session")
+        return self
+
+
+class StudySessionItem(AgentSchema):
+    period: Literal["daily", "weekly"]
+    start_date: date
+    plan_version: int = Field(ge=1)
+    state_version: int = Field(ge=0)
+    session_id: str = Field(min_length=1, max_length=64)
+    activity: str = Field(min_length=1, max_length=200)
+    subject: str | None = Field(default=None, max_length=120)
+    starts_at: datetime
+    planned_duration_minutes: int = Field(ge=1, le=1440)
+    state: Literal["pending", "in_progress", "completed", "skipped"]
+    actual_completed_minutes: int | None = Field(default=None, ge=0, le=1440)
+    duration_is_estimated: bool = True
+
+    @field_validator("starts_at")
+    @classmethod
+    def aware_session_start(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("study session timestamp must include a timezone")
+        return value.astimezone(timezone.utc)
+
+
+class StudySessionListOutput(ToolOutput):
+    timezone: str = "UTC"
+    sessions: list[StudySessionItem] = Field(default_factory=list, max_length=500)
+
+
+class StudySessionUpdateOutput(ToolOutput):
+    timezone: str = "UTC"
+    session: StudySessionItem | None = None
 
 
 class ReminderRecord(AgentSchema):
@@ -369,6 +442,7 @@ class AgentTurn(AgentSchema):
     intent: str = Field(max_length=60)
     outcome: str = Field(max_length=60)
     message: str = Field(max_length=400)
+    user_message: str | None = Field(default=None, max_length=500)
     created_at: datetime
 
     @field_validator("created_at")
@@ -397,13 +471,64 @@ class PendingAgentOperation(AgentSchema):
         return value.astimezone(timezone.utc)
 
 
+class PendingStudentMemory(AgentSchema):
+    """A structured, confirmed-later preference request; no raw utterance is kept."""
+
+    student_id: str = Field(min_length=1, max_length=64)
+    kind: Literal["preferred_study_duration", "subject_preference", "difficult_subject"]
+    value: str = Field(min_length=1, max_length=500)
+    subject: str | None = Field(default=None, max_length=120)
+    duration_minutes: int | None = Field(default=None, ge=20, le=90)
+    source_reference: str = Field(min_length=1, max_length=160)
+    expires_at: datetime
+
+    @model_validator(mode="after")
+    def valid_memory_shape(self):
+        if self.kind == "preferred_study_duration" and self.duration_minutes is None:
+            raise ValueError("a study duration preference requires duration_minutes")
+        if self.kind != "preferred_study_duration" and self.duration_minutes is not None:
+            raise ValueError("duration_minutes is only valid for a study duration preference")
+        if self.kind in {"subject_preference", "difficult_subject"} and not self.subject:
+            raise ValueError("a subject preference requires an authorized subject")
+        if self.kind == "preferred_study_duration" and self.subject is not None:
+            raise ValueError("a study duration preference cannot include a subject")
+        return self
+
+    @field_validator("expires_at")
+    @classmethod
+    def aware_memory_expiration(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("pending memory expiration must include a timezone")
+        return value.astimezone(timezone.utc)
+
+
+class PendingStudyPlanOffer(AgentSchema):
+    """Short-lived, student-scoped permission to prepare a plan preview."""
+
+    student_id: str = Field(min_length=1, max_length=64)
+    available_minutes: int | None = Field(default=None, ge=1, le=1440)
+    study_date: date
+    period: Literal["daily", "weekly"] = "daily"
+    expires_at: datetime
+
+    @field_validator("expires_at")
+    @classmethod
+    def aware_expiration(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("plan offer expiration must include a timezone")
+        return value.astimezone(timezone.utc)
+
+
 class AgentConversationMemory(AgentSchema):
     """Bounded, student-scoped turn and pending-operation state."""
 
     student_id: str | None = None
     turns: list[AgentTurn] = Field(default_factory=list, max_length=6)
     pending_operation: PendingAgentOperation | None = None
+    pending_memory_request: PendingStudentMemory | None = None
+    pending_plan_offer: PendingStudyPlanOffer | None = None
     last_referenced_task: str | None = None
+    last_recommendation_ids: list[str] = Field(default_factory=list, max_length=5)
     # Bounded per-incoming-message receipts let a worker retry retrieve the
     # already-generated response instead of advancing an action twice.
     processed_messages: list[dict[str, object]] = Field(default_factory=list, max_length=12)

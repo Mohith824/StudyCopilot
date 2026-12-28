@@ -1,6 +1,6 @@
 """Mongo-backed implementation of the bounded, verified agent memory store."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 
 from app.database.student_memory_repository import StudentMemoryRepository
@@ -27,6 +27,9 @@ class MongoAgentMemoryStore:
             return AgentConversationMemory(student_id=student_id, updated_at=now)
         payload = {key: value for key, value in row.items() if key not in {"_id", "scope_hash", "expires_at"}}
         payload["student_id"] = str(payload["student_id"])
+        offer = payload.get("pending_plan_offer")
+        if isinstance(offer, dict) and isinstance(offer.get("study_date"), str):
+            offer["study_date"] = date.fromisoformat(offer["study_date"])
         return AgentConversationMemory.model_validate(payload)
 
     async def save(self, scope_key: str, memory: AgentConversationMemory) -> None:
@@ -37,6 +40,10 @@ class MongoAgentMemoryStore:
         bounded = memory.model_copy(deep=True)
         bounded.turns = bounded.turns[-self.turn_limit:]
         document = bounded.model_dump(mode="python", exclude={"student_id", "state_version"})
+        if bounded.pending_plan_offer is not None:
+            # MongoDB's BSON codec does not support datetime.date. Persist
+            # date-only values using the project's ISO date string convention.
+            document["pending_plan_offer"]["study_date"] = bounded.pending_plan_offer.study_date.isoformat()
         row = await self.repository.save_conversation(
             memory.student_id, scope_hash, expected_version=memory.state_version, document=document,
             expires_at=now + timedelta(seconds=self.ttl_seconds), now=now,

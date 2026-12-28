@@ -172,6 +172,7 @@ def _exam_response(document: dict, timezone_name: str) -> ExamResponse:
         for key in ExamResponse.model_fields
         if key in result
     }
+    payload["timezone"] = timezone_name
     return ExamResponse.model_validate_json(
         json.dumps(payload, default=lambda value: value.isoformat())
     )

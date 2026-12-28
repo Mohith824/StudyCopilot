@@ -10,6 +10,7 @@ from app.services.whatsapp_messaging_service import (
     WhatsAppConfigurationError,
     WhatsAppInvalidRecipientError,
     WhatsAppMessagingService,
+    WhatsAppPermissionError,
     WhatsAppRateLimitError,
     WhatsAppRequestTimeoutError,
     WhatsAppUnexpectedResponseError,
@@ -81,9 +82,11 @@ async def test_missing_configuration_fails_before_http_request():
 
 
 @pytest.mark.anyio
-async def test_authentication_failure_is_classified_without_exposing_response_body():
+async def test_authentication_failure_retains_only_sanitized_provider_codes():
     async def handler(request):
-        return httpx.Response(401, json={"error": {"message": f"bad {TEST_TOKEN}"}})
+        return httpx.Response(401, json={"error": {
+            "message": f"bad {TEST_TOKEN}", "code": 190, "error_subcode": 463, "fbtrace_id": "private-trace",
+        }})
 
     service, client = await mocked_service(handler)
     try:
@@ -91,6 +94,8 @@ async def test_authentication_failure_is_classified_without_exposing_response_bo
             await service.send_text("15551234567", "private content")
         assert TEST_TOKEN not in str(error.value)
         assert "private content" not in str(error.value)
+        assert (error.value.http_status, error.value.meta_error_code, error.value.meta_error_subcode) == (401, 190, 463)
+        assert "private-trace" not in repr(error.value.__dict__)
     finally:
         await client.aclose()
 
@@ -155,15 +160,111 @@ async def test_invalid_recipient_is_rejected_before_http_request():
 @pytest.mark.anyio
 async def test_meta_invalid_recipient_error_is_classified():
     async def handler(request):
-        return httpx.Response(400, json={"error": {"code": 131030, "message": "private API detail"}})
+        return httpx.Response(400, json={
+            "error": {"code": 131030, "error_subcode": 2494010, "message": "private API detail"}
+        })
 
     service, client = await mocked_service(handler)
     try:
         with pytest.raises(WhatsAppInvalidRecipientError) as error:
             await service.send_text("15551234567", "hello")
         assert "private API detail" not in str(error.value)
+        assert (error.value.http_status, error.value.meta_error_code, error.value.meta_error_subcode) == (
+            400, 131030, 2494010,
+        )
     finally:
         await client.aclose()
+
+
+@pytest.mark.anyio
+async def test_permission_restriction_is_distinct_from_authentication():
+    async def handler(request):
+        return httpx.Response(403, json={
+            "error": {"code": 200, "error_subcode": 10, "message": "private permission detail"}
+        })
+
+    service, client = await mocked_service(handler)
+    try:
+        with pytest.raises(WhatsAppPermissionError) as error:
+            await service.send_text("15551234567", "synthetic text")
+        assert (error.value.http_status, error.value.meta_error_code, error.value.meta_error_subcode) == (403, 200, 10)
+        assert "private permission detail" not in str(error.value)
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.anyio
+async def test_generic_api_rejection_keeps_numeric_diagnostics_only():
+    async def handler(request):
+        return httpx.Response(400, json={"error": {
+            "code": 999, "error_subcode": "321", "message": "private body and 15551234567",
+            "fbtrace_id": "private-trace",
+        }})
+
+    service, client = await mocked_service(handler)
+    try:
+        with pytest.raises(WhatsAppAPIError) as error:
+            await service.send_text("15551234567", "synthetic private body")
+        assert (error.value.http_status, error.value.meta_error_code, error.value.meta_error_subcode) == (400, 999, 321)
+        assert "15551234567" not in str(error.value)
+        assert "private body" not in str(error.value)
+        assert "private-trace" not in repr(error.value.__dict__)
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.anyio
+async def test_meta_message_details_and_trace_are_sanitized_for_local_diagnostics():
+    async def handler(request):
+        return httpx.Response(400, json={
+            "error": {
+                "code": 10,
+                "error_subcode": 2018001,
+                "message": f"Recipient 15551234567 rejected token {TEST_TOKEN} body Diagnostic HELP text",
+                "error_data": {"details": "Unable to send to 15551234567: Diagnostic HELP text"},
+            },
+            "fbtrace_id": "A1B2C3_TRACE_123",
+        })
+
+    service, client = await mocked_service(handler)
+    try:
+        with pytest.raises(WhatsAppPermissionError):
+            await service.send_text("15551234567", "Diagnostic HELP text")
+        assert service.last_error is not None
+        assert service.last_error.meta_error_message is not None
+        assert "15551234567" not in service.last_error.meta_error_message
+        assert TEST_TOKEN not in service.last_error.meta_error_message
+        assert "Diagnostic HELP text" not in service.last_error.meta_error_message
+        assert service.last_error.meta_error_details == "Unable to send to [phone redacted]: [redacted]"
+        assert service.last_error.meta_trace_id == "A1B2C3_TRACE_123"
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.anyio
+async def test_owned_httpx_client_has_explicit_proxy_setting_and_keeps_tls_verification(monkeypatch):
+    import app.services.whatsapp_messaging_service as messaging_module
+
+    observed = {}
+
+    class MockClient:
+        def __init__(self, **kwargs):
+            observed.update(kwargs)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def post(self, *args, **kwargs):
+            return httpx.Response(200, json={"messages": [{"id": "wamid.proxy-test"}]})
+
+    monkeypatch.setattr(messaging_module.httpx, "AsyncClient", MockClient)
+    service = WhatsAppMessagingService(configured_settings(whatsapp_httpx_trust_env=True))
+    assert await service.send_text("15551234567", "Hello") == "wamid.proxy-test"
+    assert observed["trust_env"] is True
+    assert observed["verify"] is True
 
 
 @pytest.mark.anyio

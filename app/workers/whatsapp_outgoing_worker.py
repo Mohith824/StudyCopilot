@@ -1,6 +1,7 @@
 """Standalone worker for safely dispatching durable WhatsApp reply work."""
 
 import asyncio
+import logging
 import signal
 import socket
 from uuid import uuid4
@@ -34,12 +35,15 @@ from app.services.student_identification_service import StudentIdentificationSer
 from app.services.whatsapp_messaging_service import WhatsAppMessagingService
 from app.services.whatsapp_outgoing_message_service import WhatsAppOutgoingMessageService
 
+logger = logging.getLogger(__name__)
+
 
 async def run_outgoing_loop(service, stop_event: asyncio.Event, polling_interval: float) -> None:
     while not stop_event.is_set():
         try:
             did_work = await service.process_one()
-        except Exception:
+        except Exception as exc:
+            logger.warning("Outgoing WhatsApp worker iteration failed (error_type=%s)", type(exc).__name__)
             did_work = False
         if not did_work and not stop_event.is_set():
             try:
@@ -53,8 +57,8 @@ async def run_database_worker(stop_event: asyncio.Event) -> None:
         raise RuntimeError("MONGODB_URI must be configured to run the outgoing WhatsApp worker")
     client = AsyncMongoClient(
         settings.mongodb_uri,
-        serverSelectionTimeoutMS=3000,
-        connectTimeoutMS=3000,
+        serverSelectionTimeoutMS=15000,
+        connectTimeoutMS=15000,
         tz_aware=True,
     )
     try:

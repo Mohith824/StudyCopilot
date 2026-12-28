@@ -2,6 +2,7 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+import logging
 from typing import Any
 
 from fastapi import FastAPI
@@ -26,6 +27,8 @@ from app.database.whatsapp_outgoing_message_repository import (
     WhatsAppRecipientPreferenceRepository,
 )
 
+logger = logging.getLogger(__name__)
+
 
 def get_database(request: Request) -> Any:
     """Return the active database for routes, or a clear 503 if unavailable."""
@@ -48,8 +51,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         try:
             client = AsyncMongoClient(
                 settings.mongodb_uri,
-                serverSelectionTimeoutMS=3000,
-                connectTimeoutMS=3000,
+                serverSelectionTimeoutMS=15000,
+                connectTimeoutMS=15000,
                 tz_aware=True,
             )
             app.state.mongo_client = client
@@ -72,8 +75,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             await WhatsAppOutgoingMessageRepository(app.state.database).ensure_indexes()
             await WhatsAppRecipientPreferenceRepository(app.state.database).ensure_indexes()
             app.state.database_available = True
-        except (PyMongoError, OSError, ValueError):
+        except (PyMongoError, OSError, ValueError) as exc:
             app.state.database_available = False
+            logger.warning("MongoDB startup unavailable (error_type=%s)", type(exc).__name__)
     else:
         app.state.database_available = False
     try:

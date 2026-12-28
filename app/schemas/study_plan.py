@@ -16,7 +16,7 @@ class PlannedSession(StudyPlanSchema):
     source_record_id: str = Field(min_length=1, max_length=64)
     source_type: Literal["task", "assignment", "exam"]
     source_title: str = Field(min_length=1, max_length=200)
-    subject: str = Field(min_length=1, max_length=120)
+    subject: str | None = Field(default=None, max_length=120)
     starts_at: datetime
     planned_duration_minutes: int = Field(ge=1, le=1440)
     state: Literal["pending", "in_progress", "completed", "skipped"] = "pending"

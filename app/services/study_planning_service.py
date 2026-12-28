@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 from bson import ObjectId
 
 from app.database.study_plan_repository import StudyPlanConflict, StudyPlanRepository
-from app.schemas.ai_agent import StudentAgentContext
+from app.schemas.ai_agent import StudentAgentContext, StudySessionItem
 from app.schemas.study_plan import PlannedSession, StudyPlanPreview, StudyPlanSnapshot, UnscheduledWork
 
 
@@ -46,7 +46,7 @@ class StudyPlanningService:
         context = await self._context(student_id)
         if period not in {"daily", "weekly"} or available_minutes < 1 or available_minutes > 1440:
             raise ValueError("invalid planning window")
-        if not subjects or any(s not in context.subjects for s in subjects):
+        if any(s not in context.subjects for s in subjects) or (context.subjects and not subjects):
             raise ValueError("subjects must come from authorized student context")
         block_minutes = adaptive_session_block_minutes or self.session_block_minutes
         if not 20 <= block_minutes <= 90:
@@ -205,6 +205,14 @@ class StudyPlanningService:
         match = next((s for s in sessions if s.get("session_id") == session_id), None)
         if not match or match.get("state") not in {"pending", "in_progress"}:
             raise StudyPlanConflict("session_state_conflict")
+        if new_state in {"in_progress", "completed"}:
+            starts_at = match.get("starts_at")
+            if isinstance(starts_at, str):
+                starts_at = datetime.fromisoformat(starts_at.replace("Z", "+00:00"))
+            if not isinstance(starts_at, datetime) or starts_at.tzinfo is None or starts_at.utcoffset() is None:
+                raise StudyPlanConflict("session_start_time_unavailable")
+            if self.clock().astimezone(timezone.utc) < starts_at.astimezone(timezone.utc):
+                raise StudyPlanConflict("session_not_started")
         changes = {"state": new_state}
         if new_state == "completed":
             changes["actual_completed_minutes"] = actual_completed_minutes
@@ -220,6 +228,43 @@ class StudyPlanningService:
             raise StudyPlanConflict("concurrent_session_state_change")
         return StudyPlanSnapshot.model_validate(changed["current"])
 
+    async def list_sessions(self, student_id: str, *, from_date: date | None = None,
+                            to_date: date | None = None) -> tuple[str, list[StudySessionItem]]:
+        """List only current plan sessions owned by this verified student."""
+        if from_date and to_date and from_date > to_date:
+            raise ValueError("session date range is invalid")
+        context = await self._context(student_id)
+        zone = ZoneInfo(context.timezone)
+        documents = await self.repository.list_for_student(student_id, limit=1000)
+        sessions: list[StudySessionItem] = []
+        for document in documents:
+            current = document.get("current")
+            if not isinstance(current, dict):
+                continue
+            plan = StudyPlanSnapshot.model_validate(current)
+            for session in plan.sessions:
+                local_date = session.starts_at.astimezone(zone).date()
+                if from_date and local_date < from_date:
+                    continue
+                if to_date and local_date > to_date:
+                    continue
+                sessions.append(StudySessionItem(
+                    period=plan.period,
+                    start_date=plan.start_date,
+                    plan_version=plan.plan_version,
+                    state_version=int(document.get("state_version", 0)),
+                    session_id=session.session_id,
+                    activity=session.source_title,
+                    subject=session.subject,
+                    starts_at=session.starts_at,
+                    planned_duration_minutes=session.planned_duration_minutes,
+                    state=session.state,
+                    actual_completed_minutes=session.actual_completed_minutes,
+                    duration_is_estimated=session.duration_is_estimated,
+                ))
+        sessions.sort(key=lambda item: (item.starts_at, item.session_id, item.period, item.start_date))
+        return context.timezone, sessions
+
     async def _context(self, student_id: str) -> StudentAgentContext:
         if not ObjectId.is_valid(student_id):
             raise ValueError("student identity is invalid")
@@ -233,7 +278,14 @@ class StudyPlanningService:
         result = []
         records = [*context.tasks, *context.assignments, *context.exams]
         for record in records:
-            if not record.source_record_id or not record.subject or record.subject not in subjects:
+            if not record.source_record_id:
+                continue
+            if record.subject is None:
+                # Unassigned work is eligible only for the whole authorized profile
+                # scope. A real subject filter cannot safely infer its subject.
+                if subjects != set(context.subjects):
+                    continue
+            elif record.subject not in subjects:
                 continue
             if record.status in {"completed", "ready", "deleted"}:
                 continue

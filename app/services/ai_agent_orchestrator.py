@@ -29,9 +29,11 @@ from app.schemas.ai_agent import (
     AgentTurn,
     AcademicContextRecord,
     PendingAgentOperation,
+    PendingStudyPlanOffer,
     StudentAgentContext,
 )
 from app.schemas.ai_intent import AcademicIntent, AcademicIntentResult
+from app.services.academic_answer_service import AcademicAnswerService
 
 _SOURCE_MESSAGE_ID: ContextVar[str | None] = ContextVar("agent_source_message_id", default=None)
 
@@ -123,6 +125,86 @@ class AgentOrchestrator:
             finally:
                 _SOURCE_MESSAGE_ID.reset(token)
 
+    async def prepare_study_plan_preview(
+        self, identity: AgentIdentityContext, offer: PendingStudyPlanOffer,
+    ) -> AgentResponse:
+        """Turn an accepted conversational offer into the normal confirmed preview flow."""
+        async with self._lock_for_identity(identity):
+            now = self.clock()
+            if now.tzinfo is None or now.utcoffset() is None:
+                return self._response("error", "The planning clock is unavailable.")
+            now = now.astimezone(timezone.utc)
+            if not identity.verified or not identity.student_id or offer.student_id != identity.student_id:
+                return self._response("unauthorized", "Please verify your account before preparing a study plan.")
+            memory = await self.memory_store.get(self._memory_key(identity), student_id=identity.student_id)
+            if memory.pending_operation is not None:
+                return self._response("clarification", "Please finish or cancel the current confirmed change first.", clarification_needed=True)
+            if offer.expires_at <= now:
+                memory.pending_plan_offer = None
+                await self.memory_store.save(self._memory_key(identity), memory)
+                return self._response("clarification", "That study-plan offer expired. Ask me for a fresh recommendation.", clarification_needed=True)
+            if self.context_provider is None:
+                return self._response("unavailable", "I can't load your study context right now.")
+            try:
+                context = StudentAgentContext.model_validate(await asyncio.wait_for(
+                    self.context_provider.get_context(identity.student_id), timeout=self.request_timeout_seconds,
+                ))
+            except Exception:
+                return self._response("unavailable", "I couldn't load your study context right now. Please try again.")
+            if context.student_id != identity.student_id:
+                return self._response("unauthorized", "I couldn't verify access to that student account.")
+            if not context.subjects:
+                return self._response("unavailable", "Your registered subject context is unavailable, so I can't prepare a personalized plan yet.")
+            available = offer.available_minutes or context.study_preferences.daily_study_minutes
+            if available is None:
+                return self._response("clarification", "How many minutes can you study for this plan?", clarification_needed=True)
+            tool_name = "generate_study_plan"
+            definition = self.dispatcher.registry.get(tool_name)
+            if definition is None or definition.handler is None or definition.preview_handler is None:
+                return self._response("unavailable", "Study-plan previews are unavailable right now.")
+            args = {
+                "available_minutes": available,
+                "study_date": offer.study_date,
+                "subjects": list(context.subjects),
+                "preferences": {key: str(value) for key, value in context.study_preferences.model_dump(exclude_none=True).items()},
+                "period": offer.period,
+                "priority_overrides": {},
+            }
+            try:
+                validated = self._validate_input(definition.input_model, args)
+                preview = await asyncio.wait_for(self.dispatcher.preview(
+                    tool_name, validated.model_dump(mode="json"),
+                    execution_context=ToolExecutionContext(
+                        student_id=identity.student_id, verified=True, request_id=uuid4().hex,
+                    ),
+                ), timeout=self.request_timeout_seconds)
+            except Exception:
+                return self._response("unavailable", "I couldn't prepare a study plan preview right now. Please try again.")
+            if preview.output.status != "success":
+                return self._response("unavailable", str(preview.output.message)[:400] or "I couldn't prepare a study plan preview right now. Please try again.")
+            expires_at = confirmation_expiration(now, self.confirmation_ttl_seconds)
+            confirmation_id = uuid4().hex
+            grant = self.dispatcher.issue_confirmation(
+                definition, validated, student_id=identity.student_id, expires_at=expires_at,
+            )
+            memory.pending_plan_offer = None
+            memory.pending_operation = PendingAgentOperation(
+                tool_name=tool_name, arguments=validated.model_dump(mode="json"),
+                student_id=identity.student_id, confirmation_id=confirmation_id,
+                operation_id=confirmation_id, preview_payload=preview.trusted_payload,
+                expires_at=grant.expires_at,
+            )
+            response = AgentResponse(
+                status="confirmation_required", intent=AcademicIntent.GENERATE_STUDY_PLAN.value,
+                tool_name=tool_name,
+                message="Review this exact schedule. Reply CONFIRM to save it, or CANCEL to discard it.",
+                action_ready=True, confirmation_id=confirmation_id,
+                confirmation_arguments=validated.model_dump(mode="json", exclude_none=True),
+                result_data=preview.output.model_dump(mode="json"),
+            )
+            await self._remember(identity, memory, response, now)
+            return response
+
     @asynccontextmanager
     async def _lock_for_identity(self, identity: AgentIdentityContext):
         key = self._memory_key(identity)
@@ -175,6 +257,10 @@ class AgentOrchestrator:
                     # and ownership checks still govern all later processing.
                     pass
         command = self._command(text)
+        if command is None and memory.pending_operation is not None:
+            decision = self._natural_confirmation(text)
+            if decision is not None:
+                command = decision
         if command is not None:
             response = await self._handle_command(command, identity, memory, now)
             await self._remember(identity, memory, response, now)
@@ -183,7 +269,7 @@ class AgentOrchestrator:
         if not identity.verified or not identity.student_id:
             return self._response(
                 "unauthorized",
-                "A verified student identity is required for academic records and actions.",
+                "Please verify your account before accessing private academic records or making changes.",
             )
 
         context: StudentAgentContext | None = None
@@ -198,7 +284,7 @@ class AgentOrchestrator:
                 except Exception:
                     return self._response("unavailable", "Authorized student context is temporarily unavailable.")
                 if context.student_id != identity.student_id:
-                    return self._response("unauthorized", "Student context authorization failed.")
+                    return self._response("unauthorized", "I couldn't verify access to that student account.")
         if (
             identity.verified
             and memory.pending_operation is not None
@@ -211,6 +297,13 @@ class AgentOrchestrator:
             if resumed is not None:
                 await self._remember(identity, memory, resumed, now)
                 return resumed
+        if identity.verified and context is not None and memory.pending_operation is None:
+            followup = await self._contextual_read_followup(text, memory, context, identity, now)
+            if followup is not None:
+                followup_intent = AcademicIntent(followup.intent) if followup.intent in AcademicIntent._value2member_map_ else None
+                await self._remember(identity, memory, followup, now,
+                                     AcademicIntentResult(intent=followup_intent) if followup_intent else None)
+                return followup
         try:
             result = await asyncio.wait_for(
                 self.classifier.classify(
@@ -257,11 +350,49 @@ class AgentOrchestrator:
             await self._remember(identity, memory, response, now, result)
             return response
 
+        if result.intent == AcademicIntent.ACADEMIC_QUESTION:
+            response = await self._answer_academic_question(
+                text, memory, identity, synthetic_input=synthetic_input,
+                external_data_authorized=external_data_authorized,
+            )
+            await self._remember(
+                identity, memory, response, now, result,
+                user_message=text if response.tool_status == "success" else None,
+            )
+            return response
+
+        if result.intent == AcademicIntent.GREETING:
+            response = AgentResponse(
+                status="deterministic", intent=result.intent.value,
+                message="Hi! I can help with your academic tasks, assignments, exams, study plans, sessions, progress, and study questions. What would you like to work on?",
+            )
+            await self._remember(identity, memory, response, now, result)
+            return response
+        if result.intent == AcademicIntent.HELP:
+            response = AgentResponse(
+                status="deterministic", intent=result.intent.value,
+                message="I can help you manage tasks, assignments, exams, reminders, study plans, sessions, progress, and academic questions. Changes are shown for confirmation before they’re saved.",
+            )
+            await self._remember(identity, memory, response, now, result)
+            return response
+        if result.intent == AcademicIntent.OUT_OF_SCOPE:
+            response = AgentResponse(
+                status="deterministic", intent=result.intent.value,
+                message="I can help with academic planning and study questions. What would you like to work on?",
+            )
+            await self._remember(identity, memory, response, now, result)
+            return response
+
         tool_name = INTENT_TOOL_MAP.get(result.intent)
         if tool_name is None:
+            message = (
+                "I’m not sure what academic action you mean. You can ask about tasks, assignments, exams, study plans, sessions, reminders, progress, or an academic question."
+                if result.intent == AcademicIntent.UNKNOWN
+                else "I couldn’t identify a supported academic action. Tell me what you’d like to do, and I’ll help if it’s available."
+            )
             response = AgentResponse(
                 status="classified", intent=result.intent.value,
-                message="The request was classified. No academic operation was performed.",
+                message=message,
                 action_ready=result.action_ready,
                 clarification_needed=result.clarification_needed,
                 missing_information=result.missing_required_information,
@@ -285,14 +416,14 @@ class AgentOrchestrator:
         if not identity.verified or not identity.student_id:
             response = AgentResponse(
                 status="unauthorized", intent=result.intent.value, tool_name=tool_name,
-                message="A verified student identity is required for academic records or actions.",
+                message="Please verify your account before accessing private academic records or making changes.",
             )
             await self._remember(identity, memory, response, now, result)
             return response
 
         definition = self.dispatcher.registry.get(tool_name)
         if definition is None:
-            return self._response("error", "The requested tool is not registered.", intent=result.intent.value, tool_name=tool_name)
+            return self._response("unavailable", "That feature isn't available right now.", intent=result.intent.value, tool_name=tool_name)
         if definition.handler is None:
             response = AgentResponse(
                 status="unavailable", intent=result.intent.value, tool_name=tool_name,
@@ -414,37 +545,43 @@ class AgentOrchestrator:
         now: datetime,
     ) -> AgentResponse:
         if command == "HELP":
-            return AgentResponse(status="deterministic", intent="help", message="Send an academic request. Student records and changes require verified identity; mutations require confirmation.")
+            return AgentResponse(status="deterministic", intent="help", message="I can help with tasks, assignments, exams, reminders, study plans, sessions, progress, and academic questions. Changes are shown for confirmation before they’re saved.")
         if command in {"STOP", "START"}:
             return AgentResponse(status="deterministic", intent="help", message=f"{command} remains a deterministic command. This internal agent did not change messaging preferences.")
         if command == "REGISTER":
             return AgentResponse(status="deterministic", intent="unknown", message="REGISTER is reserved for the existing registration workflow. No registration action was performed here.")
         if command == "CANCEL" or command == "RESTART":
-            if memory.pending_operation is not None and identity.verified and memory.pending_operation.student_id == identity.student_id:
+            had_pending = bool(memory.pending_operation is not None and identity.verified
+                               and memory.pending_operation.student_id == identity.student_id)
+            if had_pending:
                 memory.pending_operation = None
-            return AgentResponse(status="deterministic", intent="unknown", message=f"{command} is a deterministic command. No AI call or academic operation was performed.")
+            if command == "CANCEL":
+                message = "No problem, I’ve cancelled that request. Nothing was changed." if had_pending else "There isn’t a pending request to cancel."
+            else:
+                message = "I’ve cleared the pending request. Nothing was changed." if had_pending else "There isn’t a pending request to restart."
+            return AgentResponse(status="deterministic", intent="unknown", message=message)
         if command != "CONFIRM":
             return AgentResponse(status="deterministic", intent="unknown", message="Command handled deterministically.")
         pending = memory.pending_operation
         if not identity.verified or not identity.student_id:
-            return self._response("unauthorized", "A verified student identity is required to confirm an operation.")
+            return self._response("unauthorized", "Please verify your account before confirming a change.")
         if pending is None or not pending.confirmation_id:
-            return self._response("clarification", "There is no pending operation to confirm.", clarification_needed=True)
+            return self._response("clarification", "There’s nothing waiting for confirmation right now.", clarification_needed=True)
         if pending.student_id != identity.student_id:
             memory.pending_operation = None
             return self._response("unauthorized", "This confirmation does not belong to the verified student.")
         if pending.expires_at <= now:
             memory.pending_operation = None
-            return self._response("clarification", "The confirmation expired. Please submit the request again.", clarification_needed=True)
+            return self._response("clarification", "That confirmation has expired. Please send the request again if you still want to make the change.", clarification_needed=True)
         definition = self.dispatcher.registry.get(pending.tool_name)
         if definition is None:
             memory.pending_operation = None
-            return self._response("error", "The pending tool is no longer registered.")
+            return self._response("unavailable", "That pending request is no longer available. Please submit it again if you still want to continue.")
         try:
             validated = self._validate_input(definition.input_model, pending.arguments)
         except ValidationError:
             memory.pending_operation = None
-            return self._response("error", "The stored confirmation arguments are no longer valid.")
+            return self._response("error", "I couldn't safely verify that confirmation. Nothing was changed; please start the request again.")
         grant = self.dispatcher.issue_confirmation(
             definition, validated, student_id=identity.student_id, expires_at=pending.expires_at
         )
@@ -485,8 +622,8 @@ class AgentOrchestrator:
             )
         except ToolDispatchError as exc:
             if exc.code == "unknown_tool":
-                return self._response("error", "The requested tool is not registered.", intent=intent.value if intent else None, tool_name=tool_name)
-            return self._response("error", "Tool arguments were rejected.", intent=intent.value if intent else None, tool_name=tool_name)
+                return self._response("unavailable", "That feature isn't available right now.", intent=intent.value if intent else None, tool_name=tool_name)
+            return self._response("clarification", "I couldn't verify those details. Please check them and try again.", intent=intent.value if intent else None, tool_name=tool_name, clarification_needed=True)
         output = result.output
         if output.status == "success":
             status = "tool_result"
@@ -503,6 +640,171 @@ class AgentOrchestrator:
             tool_status=output.status,
             result_data=output.model_dump(mode="json"),
         )
+
+    async def _answer_academic_question(
+        self,
+        question: str,
+        memory: AgentConversationMemory,
+        identity: AgentIdentityContext,
+        *,
+        synthetic_input: bool,
+        external_data_authorized: bool | None,
+    ) -> AgentResponse:
+        if not identity.verified or not identity.student_id:
+            return self._response("unauthorized", "Please verify your account before asking about private academic records.")
+        config = getattr(self.classifier, "config", None)
+        if config is not None:
+            if not getattr(config, "ai_enabled", False):
+                return self._response("unavailable", "Academic answer generation is currently unavailable.")
+            if external_data_authorized is True:
+                if not (
+                    getattr(config, "whatsapp_agent_external_ai_enabled", False)
+                    and getattr(config, "ai_api_client_age_eligible", False)
+                    and getattr(config, "ai_external_data_reviewed", False)
+                ):
+                    return self._response("unavailable", "External academic answers are not authorized for this request.")
+            elif not synthetic_input and (
+                external_data_authorized is False
+                or not getattr(config, "ai_test_mode", False)
+            ):
+                return self._response("unavailable", "External academic answers are not authorized for this request.")
+        elif not synthetic_input and external_data_authorized is not True:
+            return self._response("unavailable", "External academic answers are not authorized for this request.")
+
+        provider = getattr(self.classifier, "provider", None)
+        if provider is None:
+            return self._response("unavailable", "Academic answer generation is currently unavailable.")
+        context = [
+            {"question": turn.user_message, "answer": turn.message}
+            for turn in memory.turns
+            if turn.intent == AcademicIntent.ACADEMIC_QUESTION.value
+            and turn.outcome == "tool_result"
+            and turn.user_message
+        ][-3:]
+        try:
+            service = AcademicAnswerService(
+                provider,
+                max_output_tokens=getattr(config, "ai_max_output_tokens", 512),
+            )
+            answer = await asyncio.wait_for(
+                service.answer(question, conversation_context=context),
+                timeout=self.request_timeout_seconds,
+            )
+        except Exception:
+            return self._response("unavailable", "I couldn't generate an academic explanation right now. Please try again shortly.")
+        return AgentResponse(
+            status="tool_result", intent=AcademicIntent.ACADEMIC_QUESTION.value,
+            tool_name="answer_academic_question", message=answer[:2400],
+            action_ready=True, tool_status="success",
+        )
+
+    async def _contextual_read_followup(self, text, memory, context, identity, now):
+        clean = " ".join(text.casefold().strip().rstrip("?.! ").split())
+        if not memory.turns:
+            return None
+        prior = memory.turns[-1]
+        if prior.outcome != "tool_result":
+            return None
+        if clean in {"how much time do i have left", "how much study time do i have left", "how much study time is left today"} and prior.intent in {
+            AcademicIntent.GENERATE_STUDY_PLAN.value, AcademicIntent.RESCHEDULE_STUDY_PLAN.value,
+            "view_study_sessions",
+        }:
+            from app.schemas.ai_agent import StudySessionListArgs
+
+            today = now.astimezone(ZoneInfo(context.timezone)).date()
+            definition = self.dispatcher.registry.get("view_study_sessions")
+            if definition is None or definition.handler is None:
+                return self._response("unavailable", "I can't check your remaining study time right now.")
+            try:
+                result = await asyncio.wait_for(self.dispatcher.dispatch(
+                    "view_study_sessions", StudySessionListArgs(from_date=today, to_date=today).model_dump(mode="json"),
+                    execution_context=ToolExecutionContext(student_id=identity.student_id or "", verified=True,
+                                                           request_id=uuid4().hex), now=now,
+                ), timeout=self.request_timeout_seconds)
+            except Exception:
+                return self._response("unavailable", "I couldn't check your remaining study time right now. Please try again.")
+            if result.output.status != "success":
+                return self._response("unavailable", "I couldn't check your remaining study time right now. Please try again.")
+            remaining = 0
+            for session in result.output.sessions:
+                if session.state == "pending" and session.starts_at >= now:
+                    remaining += session.planned_duration_minutes
+                elif session.state == "in_progress":
+                    finish = session.starts_at + timedelta(minutes=session.planned_duration_minutes)
+                    if finish > now:
+                        remaining += max(1, int((finish - now).total_seconds() / 60 + 0.999))
+            hours, minutes = divmod(remaining, 60)
+            duration = (f"{hours} hour" + ("s" if hours != 1 else "") if hours else "")
+            if minutes:
+                duration += (" " if duration else "") + f"{minutes} min"
+            duration = duration or "0 min"
+            return AgentResponse(status="tool_result", intent="view_study_sessions", tool_name="view_study_sessions",
+                message=f"You have about {duration} of scheduled study time left today.", action_ready=True,
+                tool_status="success")
+        if clean in {"which one is more urgent", "which is more urgent", "which one should i do first"}:
+            records_for_intent = {
+                AcademicIntent.LIST_TASKS.value: context.tasks,
+                AcademicIntent.VIEW_ASSIGNMENTS.value: context.assignments,
+                AcademicIntent.VIEW_EXAMS.value: context.exams,
+            }.get(prior.intent)
+            if records_for_intent is None:
+                return None
+            available = [row for row in records_for_intent if row.status not in {"completed", "deleted", "ready"}]
+            if not available:
+                return self._response("clarification", "I don't see any open items in that list to compare.", clarification_needed=True)
+            priority_rank = {"high": 0, "medium": 1, "low": 2}
+            available.sort(key=lambda row: (row.due_date or date.max, priority_rank.get(row.priority, 1), row.title.casefold()))
+            first = available[0]
+            key = (first.due_date or date.max, priority_rank.get(first.priority, 1))
+            tied = [row for row in available if (row.due_date or date.max, priority_rank.get(row.priority, 1)) == key]
+            if len(tied) > 1:
+                names = "\n".join(f"• {row.title}" + (f" ({row.subject})" if row.subject else "") for row in tied[:5])
+                return self._response("clarification", "These items have the same recorded urgency. Which one do you mean?\n" + names, clarification_needed=True)
+            due = f", due {first.due_date.strftime('%d %B %Y')}" if first.due_date else ""
+            subject = f" ({first.subject})" if first.subject else ""
+            return AgentResponse(status="tool_result", intent=prior.intent,
+                message=f"Based on its recorded deadline and priority, {first.title}{subject} looks most urgent{due}.",
+                action_ready=True, tool_status="success")
+        if clean != "what about tomorrow":
+            return None
+        from app.schemas.ai_agent import AssignmentListArgs, ExamListArgs, TaskListArgs
+
+        local_tomorrow = now.astimezone(ZoneInfo(context.timezone)).date() + timedelta(days=1)
+        choices = {
+            AcademicIntent.LIST_TASKS.value: ("list_tasks", TaskListArgs(status="open", due_from=local_tomorrow, due_to=local_tomorrow)),
+            AcademicIntent.VIEW_ASSIGNMENTS.value: ("view_assignments", AssignmentListArgs(status="open", due_from=local_tomorrow, due_to=local_tomorrow)),
+            AcademicIntent.VIEW_EXAMS.value: ("view_exams", ExamListArgs(period="all", from_date=local_tomorrow, to_date=local_tomorrow)),
+        }
+        selected = choices.get(prior.intent)
+        if selected is None:
+            return None
+        tool_name, arguments = selected
+        try:
+            dispatched = await asyncio.wait_for(self.dispatcher.dispatch(
+                tool_name, arguments.model_dump(mode="json"),
+                execution_context=ToolExecutionContext(
+                    student_id=identity.student_id or "", verified=True, request_id=uuid4().hex,
+                ), now=now,
+            ), timeout=self.request_timeout_seconds)
+        except Exception:
+            return self._response("unavailable", "I couldn't check tomorrow's academic work right now. Please try again.")
+        if dispatched.output.status != "success":
+            return self._response("unavailable", "I couldn't check tomorrow's academic work right now. Please try again.")
+        items = getattr(dispatched.output, "items", [])
+        if not items:
+            label = {"view_exams": "exams", "view_assignments": "assignments", "list_tasks": "tasks"}[tool_name]
+            message = f"I couldn't find any {label} due tomorrow ({local_tomorrow.strftime('%d %B %Y')})."
+        else:
+            message = f"For tomorrow ({local_tomorrow.strftime('%d %B %Y')}):\n" + "\n".join(
+                f"• {getattr(item, 'title', getattr(item, 'name', 'Academic item'))}"
+                + (f" · {item.subject}" if getattr(item, "subject", None) else "")
+                + (f" · {str(getattr(item, 'status', getattr(item, 'preparation_status', ''))).replace('_', ' ')}"
+                   if getattr(item, "status", None) or getattr(item, "preparation_status", None) else "")
+                for item in items[:20]
+            )
+        return AgentResponse(status="tool_result", intent=prior.intent, tool_name=tool_name,
+            message=message[:1200], action_ready=True, tool_status="success",
+            result_data=dispatched.output.model_dump(mode="json"))
 
     def _build_arguments(
         self,
@@ -613,28 +915,16 @@ class AgentOrchestrator:
             if issue:
                 return args, issue
         elif intent == AcademicIntent.GENERATE_STUDY_PLAN:
-            subjects = context.subjects if context else []
-            if e.subject:
-                matches = [subject for subject in subjects if subject.casefold() == e.subject.casefold()]
-                if len(matches) != 1:
-                    return {}, "I couldn't match that subject to the verified student context. Which profile subject should I use?"
-                subjects = matches
-            elif subjects:
-                explicit = [
-                    subject for subject in subjects
-                    if subject.casefold() in text.casefold()
-                    or any(
-                        self._subject_context_matches(subject, abbreviation)
-                        and AcademicIntentClassifier._subject_context_signal(
-                            text, abbreviation
-                        )
-                        for abbreviation in SUBJECT_ABBREVIATIONS
-                    )
-                ]
-                if len(explicit) == 1:
-                    subjects = explicit
-                elif len(explicit) > 1:
-                    return {}, "Which profile subject should I include in the study plan?"
+            registered_subjects = list(context.subjects) if context else []
+            # Model entities may help resolve a request, but cannot create a subject
+            # filter unless the student actually named that authorized subject.
+            explicit = [
+                subject for subject in registered_subjects
+                if self._subject_was_supplied(text, subject)
+            ]
+            if not explicit and e.subject and self._subject_was_supplied(text, e.subject):
+                return {}, "I couldn't match that subject to the verified student context. Please choose a registered subject."
+            subjects = explicit or registered_subjects
             preferences = context.study_preferences.model_dump(exclude_none=True) if context else {}
             local_today = now.astimezone(ZoneInfo(context.timezone if context else "UTC")).date()
             period = "weekly" if any(token in text.casefold() for token in ("week", "weekly", "next seven days")) else "daily"
@@ -783,7 +1073,9 @@ class AgentOrchestrator:
 
     @staticmethod
     def _subject_was_supplied(text: str, subject: str) -> bool:
-        if subject.casefold() in text.casefold():
+        # Phrase matching must respect token boundaries: e.g. "AI" must not
+        # match the letters inside "available" in a study-duration request.
+        if re.search(rf"(?<!\w){re.escape(subject)}(?!\w)", text, re.I):
             return True
         return any(
             (
@@ -987,6 +1279,8 @@ class AgentOrchestrator:
         response: AgentResponse,
         now: datetime,
         result: AcademicIntentResult | None = None,
+        *,
+        user_message: str | None = None,
     ) -> None:
         if not identity.verified:
             return
@@ -996,6 +1290,7 @@ class AgentOrchestrator:
             intent=result.intent.value if result else "deterministic",
             outcome=response.status,
             message=response.message[:400],
+            user_message=user_message[:500] if user_message else None,
             created_at=now,
         ))
         source_message_id = _SOURCE_MESSAGE_ID.get()
@@ -1032,6 +1327,15 @@ class AgentOrchestrator:
         clean = text.strip() if isinstance(text, str) else ""
         command = COMMANDS.get(clean.rstrip("!.? ").upper())
         return command
+
+    @staticmethod
+    def _natural_confirmation(text: str) -> str | None:
+        clean = " ".join((text or "").casefold().strip().rstrip(".!? ").split())
+        if clean in {"yes, save it", "yes save it", "go ahead", "go ahead and save it", "yes, go ahead", "yes go ahead", "please save it"}:
+            return "CONFIRM"
+        if clean in {"no, cancel that", "no cancel that", "actually, never mind", "actually never mind", "never mind", "forget it", "don't save it", "do not save it"}:
+            return "CANCEL"
+        return None
 
     @staticmethod
     def _response(status: str, message: str, **kwargs) -> AgentResponse:

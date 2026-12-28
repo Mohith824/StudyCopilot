@@ -1,6 +1,7 @@
 """Standalone durable reminder scheduler: python -m app.workers.scheduler_worker."""
 
 import asyncio
+import logging
 import signal
 import socket
 from datetime import datetime, timezone
@@ -26,6 +27,8 @@ from app.database.recommendation_feedback_repository import RecommendationFeedba
 from app.database.student_memory_repository import StudentMemoryRepository
 from app.database.whatsapp_outgoing_message_repository import WhatsAppOutgoingMessageRepository, WhatsAppRecipientPreferenceRepository
 from app.database.whatsapp_student_identity_repository import WhatsAppStudentIdentityRepository
+
+logger = logging.getLogger(__name__)
 
 
 class SchedulerWorker:
@@ -120,9 +123,9 @@ async def run_scheduler_loop(worker, stop_event: asyncio.Event, polling_interval
     while not stop_event.is_set():
         try:
             await worker.process_once()
-        except Exception:
+        except Exception as exc:
             # Fail closed and keep polling; individual jobs retain durable state.
-            pass
+            logger.warning("Scheduler worker iteration failed (error_type=%s)", type(exc).__name__)
         if not stop_event.is_set():
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=polling_interval)
@@ -158,7 +161,7 @@ async def async_main():
     try:
         await run_database_worker(stop_event)
     except Exception as exc:
-        print(f"Scheduler worker stopped: {type(exc).__name__}. Check MongoDB configuration and availability.")
+        logger.error("Scheduler worker stopped (error_type=%s)", type(exc).__name__)
 
 
 def main():

@@ -70,6 +70,13 @@ class AcademicEntities(BaseModel):
     reminder_date: date | None = None
     reminder_time: time | None = None
     reminder_at: datetime | None = None
+
+    @field_validator("exam_time")
+    @classmethod
+    def exam_time_is_student_local(cls, value: time | None) -> time | None:
+        # Exam dates carry the student's timezone separately. A provider's
+        # trailing Z on a clock-only value is not a UTC instant.
+        return value.replace(tzinfo=None) if value is not None else None
     student_timezone: str | None = Field(default=None, max_length=80)
 
     @field_validator(

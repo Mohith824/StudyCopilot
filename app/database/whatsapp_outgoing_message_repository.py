@@ -8,6 +8,19 @@ from pymongo.errors import DuplicateKeyError
 
 from app.schemas.whatsapp_outgoing_message import WhatsAppOutgoingMessage
 
+
+def _sanitized_provider_diagnostics(
+    http_status: int | None, meta_error_code: int | None, meta_error_subcode: int | None,
+) -> dict[str, int]:
+    values: dict[str, int] = {}
+    if isinstance(http_status, int) and not isinstance(http_status, bool) and 100 <= http_status <= 599:
+        values["sanitized_http_status"] = http_status
+    for key, value in (("sanitized_meta_error_code", meta_error_code),
+                       ("sanitized_meta_error_subcode", meta_error_subcode)):
+        if isinstance(value, int) and not isinstance(value, bool) and -(2**31) <= value <= 2**31 - 1:
+            values[key] = value
+    return values
+
 DELIVERY_RANK = {"failed": 0, "sent": 1, "delivered": 2, "read": 3}
 
 
@@ -132,6 +145,10 @@ class WhatsAppOutgoingMessageRepository:
         })
         return WhatsAppOutgoingMessage.model_validate(document) if document else None
 
+    async def find_by_id(self, outgoing_message_id: str):
+        document = await self.collection.find_one({"outgoing_message_id": outgoing_message_id})
+        return WhatsAppOutgoingMessage.model_validate(document) if document else None
+
     async def find_by_meta_message_id(self, business_account_id: str, receiving_phone_number_id: str, meta_message_id: str):
         document = await self.collection.find_one({
             "business_account_id": business_account_id,
@@ -166,6 +183,43 @@ class WhatsAppOutgoingMessageRepository:
                 "$inc": {"attempt_count": 1},
             },
             sort=[("created_at", ASCENDING)],
+            return_document=ReturnDocument.AFTER,
+        )
+
+    async def claim_fresh_pending_by_id(
+        self, outgoing_message_id: str, worker_id: str, *, lease_seconds: int,
+        now: datetime | None = None,
+    ):
+        """Atomically claim exactly one pending record that has never been attempted."""
+        now = now or datetime.now(timezone.utc)
+        import secrets
+
+        return await self.collection.find_one_and_update(
+            {
+                "outgoing_message_id": outgoing_message_id,
+                "processing_status": "pending",
+                "attempt_count": 0,
+                "$and": [
+                    {"$or": [{"claim_token": {"$exists": False}}, {"claim_token": None}]},
+                    {"$or": [{"dispatched_at": {"$exists": False}}, {"dispatched_at": None}]},
+                    {"$or": [
+                        {"next_retry_at": {"$exists": False}},
+                        {"next_retry_at": None},
+                        {"next_retry_at": {"$lte": now}},
+                    ]},
+                ],
+            },
+            {
+                "$set": {
+                    "processing_status": "processing",
+                    "claim_token": secrets.token_urlsafe(32),
+                    "worker_id": worker_id,
+                    "lease_expires_at": now + timedelta(seconds=lease_seconds),
+                    "dispatched_at": now,
+                    "updated_at": now,
+                },
+                "$inc": {"attempt_count": 1},
+            },
             return_document=ReturnDocument.AFTER,
         )
 
@@ -211,25 +265,35 @@ class WhatsAppOutgoingMessageRepository:
             return True
         return False
 
-    async def mark_retry(self, outgoing_message_id: str, claim_token: str, *, delay_seconds: int, error_code: str, now: datetime | None = None) -> bool:
+    async def mark_retry(
+        self, outgoing_message_id: str, claim_token: str, *, delay_seconds: int, error_code: str,
+        now: datetime | None = None, http_status: int | None = None,
+        meta_error_code: int | None = None, meta_error_subcode: int | None = None,
+    ) -> bool:
         now = now or datetime.now(timezone.utc)
+        diagnostics = _sanitized_provider_diagnostics(http_status, meta_error_code, meta_error_subcode)
         result = await self.collection.update_one(
             {"outgoing_message_id": outgoing_message_id, "processing_status": "processing", "claim_token": claim_token, "lease_expires_at": {"$gt": now}},
             {
-                "$set": {"processing_status": "pending", "next_retry_at": now + timedelta(seconds=delay_seconds), "sanitized_error_code": error_code, "updated_at": now},
+                "$set": {"processing_status": "pending", "next_retry_at": now + timedelta(seconds=delay_seconds), "sanitized_error_code": error_code, "updated_at": now, **diagnostics},
                 "$unset": {"claim_token": "", "worker_id": "", "lease_expires_at": "", "dispatched_at": ""},
             },
         )
         return result.modified_count == 1
 
-    async def mark_terminal(self, outgoing_message_id: str, claim_token: str, status: str, error_code: str, *, now: datetime | None = None) -> bool:
+    async def mark_terminal(
+        self, outgoing_message_id: str, claim_token: str, status: str, error_code: str, *,
+        now: datetime | None = None, http_status: int | None = None,
+        meta_error_code: int | None = None, meta_error_subcode: int | None = None,
+    ) -> bool:
         if status not in {"failed", "delivery_uncertain", "suppressed"}:
             raise ValueError("unsupported terminal outgoing status")
         now = now or datetime.now(timezone.utc)
+        diagnostics = _sanitized_provider_diagnostics(http_status, meta_error_code, meta_error_subcode)
         result = await self.collection.update_one(
             {"outgoing_message_id": outgoing_message_id, "processing_status": "processing", "claim_token": claim_token, "lease_expires_at": {"$gt": now}},
             {
-                "$set": {"processing_status": status, "sanitized_error_code": error_code, "updated_at": now},
+                "$set": {"processing_status": status, "sanitized_error_code": error_code, "updated_at": now, **diagnostics},
                 "$unset": {"claim_token": "", "worker_id": "", "lease_expires_at": "", "next_retry_at": ""},
             },
         )

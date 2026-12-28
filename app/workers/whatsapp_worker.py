@@ -1,6 +1,7 @@
 """Standalone polling worker for persisted incoming WhatsApp messages."""
 
 import asyncio
+import logging
 import signal
 import socket
 from uuid import uuid4
@@ -33,14 +34,17 @@ from app.database.reminder_repository import ReminderRepository, SchedulerJobRep
 from app.database.student_memory_repository import StudentMemoryRepository
 from app.database.recommendation_feedback_repository import RecommendationFeedbackRepository
 
+logger = logging.getLogger(__name__)
+
 
 async def run_worker_loop(processing_service, stop_event: asyncio.Event, polling_interval: float) -> None:
     """Poll until shutdown; wait when idle or when MongoDB temporarily fails."""
     while not stop_event.is_set():
         try:
             did_work = await processing_service.process_one()
-        except Exception:
+        except Exception as exc:
             # Keep the worker alive through transient database/processing infrastructure errors.
+            logger.warning("Incoming WhatsApp worker iteration failed (error_type=%s)", type(exc).__name__)
             did_work = False
         if not did_work and not stop_event.is_set():
             try:
@@ -55,8 +59,8 @@ async def run_database_worker(stop_event: asyncio.Event) -> None:
 
     client = AsyncMongoClient(
         settings.mongodb_uri,
-        serverSelectionTimeoutMS=3000,
-        connectTimeoutMS=3000,
+        serverSelectionTimeoutMS=15000,
+        connectTimeoutMS=15000,
         tz_aware=True,
     )
     try:

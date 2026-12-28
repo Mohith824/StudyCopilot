@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     whatsapp_verify_token: SecretStr | None = None
     whatsapp_app_secret: SecretStr | None = None
     whatsapp_api_version: str | None = None
+    whatsapp_httpx_trust_env: bool = False
     whatsapp_worker_poll_interval_seconds: float = Field(default=1.0, gt=0)
     whatsapp_worker_lease_seconds: int = Field(default=60, ge=1)
     whatsapp_worker_max_attempts: int = Field(default=5, ge=1)
@@ -45,6 +46,8 @@ class Settings(BaseSettings):
     ai_enabled: bool = False
     ai_provider: str = "gemini"
     ai_test_mode: bool = True
+    ai_api_client_age_eligible: bool = False
+    ai_external_data_reviewed: bool = False
     gemini_api_key: SecretStr | None = None
     gemini_model: str = "gemini-3.5-flash-lite"
     ai_request_timeout_seconds: float = Field(default=20.0, gt=0, le=120)
@@ -98,6 +101,10 @@ class Settings(BaseSettings):
                 raise ValueError("external WhatsApp AI requires an explicitly live runtime environment")
             if self.ai_test_mode:
                 raise ValueError("external WhatsApp AI cannot run in AI test mode")
+            if not self.ai_api_client_age_eligible:
+                raise ValueError("external WhatsApp AI requires verified Gemini API Client age eligibility")
+            if not self.ai_external_data_reviewed:
+                raise ValueError("external WhatsApp AI requires completed provider data-use and privacy review")
             if not self.ai_configuration_ready():
                 raise ValueError("external WhatsApp AI requires complete AI provider configuration")
         if self.whatsapp_live_outgoing_delivery_enabled:

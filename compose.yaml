@@ -1,0 +1,70 @@
+services:
+  main-api:
+    build: .
+    image: studypilot:local
+    command: ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    env_file:
+      - path: .env
+        required: false
+    expose: ["8000"]
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/db', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  webhook:
+    build: .
+    image: studypilot:local
+    command: ["python", "-m", "uvicorn", "app.webhook_main:app", "--host", "0.0.0.0", "--port", "8001"]
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "${WEBHOOK_BIND_ADDRESS:-127.0.0.1}:8001:8001"
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.create_connection(('127.0.0.1',8001),timeout=3); s.close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  incoming-worker:
+    build: .
+    image: studypilot:local
+    command: ["python", "-m", "app.workers.whatsapp_worker"]
+    env_file:
+      - path: .env
+        required: false
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  outgoing-worker:
+    build: .
+    image: studypilot:local
+    command: ["python", "-m", "app.workers.whatsapp_outgoing_worker"]
+    env_file:
+      - path: .env
+        required: false
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  scheduler-worker:
+    build: .
+    image: studypilot:local
+    command: ["python", "-m", "app.workers.scheduler_worker"]
+    env_file:
+      - path: .env
+        required: false
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s

@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Awaitable, Callable, TypeVar
@@ -30,6 +31,10 @@ from app.schemas.ai_agent import (
     StudyPlanGenerateArgs,
     StudyPlanRescheduleArgs,
     StudyPlanToolOutput,
+    StudySessionListArgs,
+    StudySessionListOutput,
+    StudySessionUpdateArgs,
+    StudySessionUpdateOutput,
     TaskCreateArgs,
     TaskListArgs,
     TaskToolOutput,
@@ -37,6 +42,8 @@ from app.schemas.ai_agent import (
     ToolOutput,
 )
 from app.schemas.ai_intent import AcademicIntent
+
+logger = logging.getLogger(__name__)
 
 TInput = TypeVar("TInput", bound=BaseModel)
 TOutput = TypeVar("TOutput", bound=ToolOutput)
@@ -184,9 +191,16 @@ class ToolDispatcher:
             output = definition.output_model.model_validate(raw_output)
             return ToolDispatchResult(tool_name, output, definition.mock_tool)
         except asyncio.TimeoutError:
-            return self._status(definition, "failed", "tool_timeout")
-        except Exception:
-            return self._status(definition, "failed", "tool_execution_failed")
+            logger.error("academic_tool_failed stage=execution tool=%s error_type=TimeoutError", tool_name)
+            return self._status(definition, "failed", "That took too long. Please try again.")
+        except Exception as exc:
+            validation_code = _known_plan_validation_code(exc) if tool_name in {
+                "generate_study_plan", "reschedule_study_plan"
+            } else None
+            suffix = f" validation_code={validation_code}" if validation_code else ""
+            logger.error("academic_tool_failed stage=execution tool=%s error_type=%s%s",
+                         tool_name, type(exc).__name__, suffix)
+            return self._status(definition, "failed", _friendly_tool_failure(exc))
 
     @staticmethod
     def issue_confirmation(
@@ -227,11 +241,16 @@ class ToolDispatcher:
             output = definition.output_model.model_validate(result.output)
             return ToolDispatchResult(tool_name, output, definition.mock_tool, result.trusted_payload)
         except asyncio.TimeoutError:
-            return self._status(definition, "failed", "tool_timeout")
-        except (ValidationError, TypeError, ValueError):
-            return self._status(definition, "failed", "tool_execution_failed")
-        except Exception:
-            return self._status(definition, "failed", "tool_execution_failed")
+            logger.error("academic_tool_failed stage=preview tool=%s error_type=TimeoutError", tool_name)
+            return self._status(definition, "failed", "That took too long. Please try again.")
+        except Exception as exc:
+            validation_code = _known_plan_validation_code(exc) if tool_name in {
+                "generate_study_plan", "reschedule_study_plan"
+            } else None
+            suffix = f" validation_code={validation_code}" if validation_code else ""
+            logger.error("academic_tool_failed stage=preview tool=%s error_type=%s%s",
+                         tool_name, type(exc).__name__, suffix)
+            return self._status(definition, "failed", _friendly_tool_failure(exc))
 
     @staticmethod
     def arguments_digest(arguments: BaseModel) -> str:
@@ -310,6 +329,8 @@ def create_unavailable_tool_registry() -> ToolRegistry:
         ("view_reminders", ReminderListArgs, ReminderToolOutput, False),
         ("view_progress", ProgressArgs, ProgressToolOutput, False),
         ("update_study_preferences", PreferencesUpdateArgs, PreferencesToolOutput, True),
+        ("view_study_sessions", StudySessionListArgs, StudySessionListOutput, False),
+        ("update_study_session", StudySessionUpdateArgs, StudySessionUpdateOutput, True),
     ]
     registry = ToolRegistry()
     for name, input_model, output_model, mutating in rows:
@@ -321,4 +342,30 @@ def confirmation_expiration(now: datetime, seconds: int = 300) -> datetime:
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("confirmation time must be timezone-aware")
     return now.astimezone(timezone.utc) + timedelta(seconds=seconds)
+
+
+def _friendly_tool_failure(exc: Exception) -> str:
+    """Map known safe domain codes without returning exception details."""
+    code = getattr(exc, "code", None)
+    if code == "session_not_started":
+        return "That study session hasn't started yet. You can mark it complete once it begins."
+    if code in {"stale_plan_or_state_version", "concurrent_session_state_change", "session_state_conflict"}:
+        return "That study session changed while we were working. Refresh your sessions and try again."
+    return "I couldn't complete that request right now. Please try again."
+
+
+def _known_plan_validation_code(exc: Exception) -> str | None:
+    """Return an allowlisted diagnostic code for known planner validation errors."""
+    if not isinstance(exc, ValueError):
+        return None
+    codes = {
+        "invalid planning window": "invalid_planning_window",
+        "subjects must come from authorized student context": "invalid_subject_scope",
+        "adaptive session block must be between 20 and 90 minutes": "invalid_session_block",
+        "planner clock must be timezone-aware": "invalid_planner_clock",
+        "priority override must identify one authorized academic record": "invalid_priority_reference",
+        "adaptive workload estimate is invalid": "invalid_workload_adjustment",
+        "study end must be after study start within the same day": "invalid_study_hours",
+    }
+    return codes.get(str(exc), "planner_validation_failed")
 

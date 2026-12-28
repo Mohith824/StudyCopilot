@@ -48,4 +48,7 @@ def create_academic_agent(database, classifier, *, memory_store=None) -> AgentOr
         memory_store=memory_store,
     )
     agent.recommendation_service = recommendation_service
+    agent.progress_service = progress_service
+    agent.study_planning_service = planner
+    agent.adaptive_planner = adaptive_planner
     return agent

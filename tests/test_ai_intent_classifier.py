@@ -141,6 +141,23 @@ async def test_relative_dates_use_student_timezone_and_injected_clock():
 
 
 @pytest.mark.anyio
+async def test_relative_exam_date_uses_student_date_after_utc_crosses_local_midnight():
+    provider = FakeProvider(AcademicIntentResult(
+        intent=AcademicIntent.ADD_EXAM,
+        entities=AcademicEntities(exam_name="Synthetic final", subject="AI",
+                                  exam_time=time(10, 0, tzinfo=timezone.utc)),
+    ))
+    result = await AcademicIntentClassifier(provider, config=enabled_settings()).classify(
+        "Record my AI exam tomorrow at 10 AM",
+        student_timezone="Asia/Kolkata",
+        reference_now=datetime(2026, 12, 31, 18, 45, tzinfo=timezone.utc),
+    )
+    assert result.entities.exam_date == date(2027, 1, 2)
+    assert result.entities.exam_time == time(10, 0)
+    assert result.entities.exam_time.tzinfo is None
+
+
+@pytest.mark.anyio
 async def test_next_friday_exam_date_is_resolved_deterministically():
     provider = FakeProvider(
         AcademicIntentResult(intent=AcademicIntent.ADD_EXAM, entities=AcademicEntities(exam_name="Computer Vision"))
@@ -448,6 +465,63 @@ async def test_prompt_separates_intent_from_readiness_and_prohibits_invented_sub
     assert "intended action separately from readiness" in prompt
     assert "do not invent subjects" in prompt
     assert "clarification_required only when the intended action itself cannot be identified" in system_instruction
+
+
+@pytest.mark.anyio
+async def test_completion_and_assignment_edit_intents_are_distinguished_in_prompt():
+    cases = [
+        (
+            "Mark my assignment as completed",
+            AcademicIntent.COMPLETE_TASK,
+            AcademicEntities(),
+            False,
+            "task_reference",
+        ),
+        (
+            "I finished my AI assignment",
+            AcademicIntent.COMPLETE_TASK,
+            AcademicEntities(task_reference="AI assignment"),
+            True,
+            None,
+        ),
+        (
+            "Change my AI assignment deadline",
+            AcademicIntent.UPDATE_ASSIGNMENT,
+            AcademicEntities(
+                assignment_reference="AI assignment",
+                deadline_date=date(2026, 12, 30),
+            ),
+            True,
+            None,
+        ),
+    ]
+    for user_text, intent, entities, ready, missing in cases:
+        provider = FakeProvider(AcademicIntentResult(intent=intent, entities=entities))
+        result = await AcademicIntentClassifier(provider, config=enabled_settings()).classify(user_text)
+        prompt, _, _ = provider.calls[0]
+
+        assert result.intent == intent
+        assert result.action_ready is ready
+        assert ("task_reference" in result.missing_required_information) is (missing == "task_reference")
+        assert "finished, completed, or done" in prompt
+        assert "change details of an existing assignment" in prompt
+
+
+@pytest.mark.anyio
+async def test_ambiguous_completion_keeps_complete_task_and_requests_reference_clarification():
+    provider = FakeProvider(AcademicIntentResult(
+        intent=AcademicIntent.COMPLETE_TASK,
+        entities=AcademicEntities(subject="AI"),
+    ))
+    result = await AcademicIntentClassifier(provider, config=enabled_settings()).classify(
+        "I am done with my AI assignment."
+    )
+
+    assert result.intent == AcademicIntent.COMPLETE_TASK
+    assert result.missing_required_information == ["task_reference"]
+    assert result.clarification_needed is True
+    assert result.clarification_question
+    assert result.action_ready is False
 
 
 @pytest.mark.anyio

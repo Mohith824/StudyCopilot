@@ -183,13 +183,22 @@ def create_academic_tool_registry(academics, exams, study_planner=None, reminder
                                         handler=view_progress, mutating=False, timeout_seconds=10))
     if study_planner is not None or adaptive_planner is not None:
         planner_service = adaptive_planner or study_planner
-        from app.schemas.ai_agent import StudyPlanGenerateArgs, StudyPlanRescheduleArgs, StudyPlanToolOutput
+        base_planner = planner_service.planner if adaptive_planner is not None else planner_service
+        from app.schemas.ai_agent import (
+            StudyPlanGenerateArgs, StudyPlanRescheduleArgs, StudyPlanToolOutput,
+            StudySessionListArgs, StudySessionListOutput, StudySessionUpdateArgs,
+            StudySessionUpdateOutput,
+        )
         from app.schemas.study_plan import StudyPlanPreview
 
         async def _preview(args, context, *, period):
             student = await planner_service.planner._context(context.student_id) if adaptive_planner is not None else await planner_service._context(context.student_id)
             available = args.available_minutes
-            subjects = args.subjects if hasattr(args, "subjects") else student.subjects
+            # An empty list means the request did not select a subject. Keep the
+            # full authorized profile scope in that case; passing [] through to
+            # StudyPlanningService would be rejected as an invalid filter even
+            # though no filter is the normal conversational planning default.
+            subjects = (args.subjects or student.subjects) if hasattr(args, "subjects") else student.subjects
             preferences = args.preferences if hasattr(args, "preferences") else student.study_preferences.model_dump(exclude_none=True)
             preview = await planner_service.preview(
                 context.student_id, period=period, start_date=args.study_date,
@@ -212,6 +221,43 @@ def create_academic_tool_registry(academics, exams, study_planner=None, reminder
         async def preview_reschedule(args, context):
             return await _preview(args, context, period=args.period)
 
+        async def list_study_sessions(args: StudySessionListArgs, context):
+            timezone_name, sessions = await base_planner.list_sessions(
+                context.student_id, from_date=args.from_date, to_date=args.to_date,
+            )
+            return StudySessionListOutput(
+                status="success",
+                message="Scheduled study sessions retrieved." if sessions else "No scheduled study sessions were found for that date range.",
+                timezone=timezone_name, sessions=sessions,
+            )
+
+        async def update_study_session(args: StudySessionUpdateArgs, context):
+            await base_planner.update_session(
+                context.student_id, period=args.period, start_date=args.start_date,
+                plan_version=args.plan_version, state_version=args.state_version,
+                session_id=args.session_id, new_state=args.new_state,
+                operation_id=context.request_id,
+                actual_completed_minutes=args.actual_completed_minutes,
+            )
+            timezone_name, sessions = await base_planner.list_sessions(context.student_id)
+            updated = next((session for session in sessions if session.session_id == args.session_id), None)
+            if updated is None:
+                return StudySessionUpdateOutput(status="failed", message="The session update was not found after saving.")
+            action = "completed" if args.new_state == "completed" else "skipped"
+            return StudySessionUpdateOutput(
+                status="success", message=f"Study session marked {action}.",
+                timezone=timezone_name, session=updated,
+            )
+
+        registry.replace(ToolDefinition(
+            "view_study_sessions", StudySessionListArgs, StudySessionListOutput,
+            handler=list_study_sessions, mutating=False, timeout_seconds=10,
+        ))
+        registry.replace(ToolDefinition(
+            "update_study_session", StudySessionUpdateArgs, StudySessionUpdateOutput,
+            handler=update_study_session, mutating=True, timeout_seconds=10,
+        ))
+
         registry.replace(ToolDefinition(
             "generate_study_plan", StudyPlanGenerateArgs, StudyPlanToolOutput,
             handler=save_plan, mutating=True, preview_handler=preview_generate, timeout_seconds=10,
@@ -225,14 +271,25 @@ def create_academic_tool_registry(academics, exams, study_planner=None, reminder
 
 def _plan_output(plan, *, preview: bool):
     from app.schemas.ai_agent import StudySession, StudyPlanToolOutput
+    if plan.sessions:
+        message = ("Plan preview is ready. Session lengths are estimates; review the schedule and reply CONFIRM to save this exact version."
+                   if preview else "Study plan saved. The confirmed schedule is below; session lengths are estimates.")
+    elif plan.unscheduled_work:
+        message = ("No sessions could be scheduled. The work below needs a duration estimate or does not fit in the available window."
+                   if preview else "Study plan saved with no sessions. The work below needs a duration estimate or does not fit in the available window.")
+    else:
+        message = ("No eligible open academic work was found for this date and subject scope. No sessions are proposed."
+                   if preview else "Study plan saved with no sessions because no eligible open academic work matched this date and subject scope.")
     return StudyPlanToolOutput(
         status="success",
-        message=("Plan preview is ready. Durations are estimates; send CONFIRM to save this exact version."
-                 if preview else "Study plan saved."),
-        sessions=[StudySession(subject=session.subject, starts_at=session.starts_at,
-                               duration_minutes=session.planned_duration_minutes)
+        message=message,
+        sessions=[StudySession(subject=session.subject, activity=session.source_title,
+                               starts_at=session.starts_at,
+                               duration_minutes=session.planned_duration_minutes,
+                               duration_is_estimated=session.duration_is_estimated)
                   for session in plan.sessions],
         plan_id=plan.plan_id, plan_version=plan.plan_version, period=plan.period,
+        timezone=plan.timezone,
         unscheduled=[item.model_dump(mode="json") for item in plan.unscheduled_work], preview=preview,
         adaptive_mode=plan.adaptive_mode, adaptive_adjustments=plan.adaptive_adjustments,
         recommendations=plan.recommendations,
@@ -263,6 +320,7 @@ def _exam_item(record) -> ExamRecord:
         subject=record.subject,
         exam_date=record.exam_date,
         exam_time=record.exam_time,
+        timezone=record.timezone,
         syllabus_topics=record.syllabus_topics,
         estimated_preparation_minutes=record.estimated_preparation_minutes,
         preparation_status=record.preparation_status,
